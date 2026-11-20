@@ -1,0 +1,13 @@
+[
+  {
+    "name": "Beach, Please! 2027 (Bukarest)",
+    "origin": "BUD",
+    "destination": "OTP",
+    "city_name": "Bukarest",
+    "departure_date": "2027-07-07",
+    "return_date": "2027-07-12",
+    "target_price_huf": 45000,
+    "check_every_n_days": 3,
+    "active": false
+  }
+]

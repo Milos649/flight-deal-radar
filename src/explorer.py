@@ -2,6 +2,7 @@ import os
 import requests
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
+from database import can_make_api_call, log_api_call
 from ingestion import fetch_flight_price
 
 load_dotenv()
@@ -26,6 +27,9 @@ def discover_cheapest_destinations(
     max_price_huf: int = 55000,
     max_stops: int = 1
 ) -> list[dict]:
+    if not can_make_api_call():
+        return []
+
     url = "https://serpapi.com/search.json"
     arrival_area_id = REGION_IDS.get(region_key.upper(), region_key)
 
@@ -47,13 +51,14 @@ def discover_cheapest_destinations(
         if response.status_code != 200:
             print(f"[HIBA] Explore API hiba: {response.text}")
             return []
+        log_api_call("google_travel_explore")
         data = response.json()
     except requests.RequestException as e:
         print(f"[HIBA] Hálózati hiba az Explore API hívásakor: {e}")
         return []
 
     destinations = data.get("destinations", [])
-    
+
     raw_deals = []
     for dest in destinations:
         price = dest.get("flight_price")
@@ -95,7 +100,7 @@ def discover_cheapest_destinations(
 def deep_check_top_candidates(candidates: list[dict], top_n: int = 3, custom_stay_days: int = None) -> list[dict]:
     """
     Ha custom_stay_days meg van adva (pl. 0 = egynapos út, 2 = 2 nap, 3 = 3 nap),
-    akkor az Explore által talált legolcsóbb odautazási dátumhoz hozzáadja a kért napokat!
+    akkor az Explore által talált legolcsóbb odautazási dátumhoz hozzáadja a kért napokat.
     """
     verified_flights = []
     for item in candidates[:top_n]:
@@ -107,17 +112,17 @@ def deep_check_top_candidates(candidates: list[dict], top_n: int = 3, custom_sta
             ret_date = (dep_dt + timedelta(days=custom_stay_days)).strftime("%Y-%m-%d")
 
         print(f"🔎 [MÉLYELEMZÉS] {item['city_name']} ({item['destination']}): {dep_date} -> {ret_date} (Explore alapár: {item['explore_price']} Ft)")
-        
+
         exact_flight = fetch_flight_price(
             origin=item["origin"],
             destination=item["destination"],
             departure_date=dep_date,
             return_date=ret_date
         )
-        
+
         if exact_flight:
             exact_flight["city_name"] = item["city_name"]
             exact_flight["return_date"] = ret_date
             verified_flights.append(exact_flight)
-            
+
     return verified_flights

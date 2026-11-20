@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from datetime import datetime, timedelta
@@ -7,7 +8,15 @@ from dotenv import load_dotenv
 sys.path.append(str(Path(__file__).resolve().parent / "src"))
 load_dotenv()
 
-from database import init_db, should_send_alert, record_alert_sent
+from database import (
+    BASE_DIR,
+    init_db,
+    should_send_alert,
+    record_alert_sent,
+    get_monthly_api_usage,
+    get_monthly_api_limit,
+    days_since_last_check,
+)
 from explorer import discover_cheapest_destinations, deep_check_top_candidates
 from ingestion import fetch_flight_price
 from analyzer import evaluate_price_deal
@@ -16,6 +25,7 @@ from visualizer import generate_price_chart
 from notifier import send_telegram_alert
 
 ROTATION_POOL = ["ITALY", "GREECE", "SPAIN"]
+WATCHLIST_PATH = BASE_DIR / "watchlist.json"
 
 PERIOD_ALIASES = {
     "ANY": [0], "0": [0], "BARMIKOR": [0], "BÁRMIKOR": [0],
@@ -43,18 +53,23 @@ def parse_optional_int(env_key: str) -> int | None:
         return None
     return int(val)
 
+def is_valid_date(date_str: str) -> bool:
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
 SEARCH_CONFIG = {
     "origin": os.getenv("SEARCH_ORIGIN") or "BUD",
     "region_mode": os.getenv("SEARCH_REGION") or "AUTO_ROTATE",
-    # Elfogad: ANY / 0, hónapszám (6 vagy 6,7), hónapnév (JUNIUS), vagy évszak (SUMMER / NYAR)
     "period": os.getenv("SEARCH_PERIOD") or os.getenv("SEARCH_MONTH") or "ANY",
-    "date_from": (os.getenv("DATE_FROM") or "").strip(),  # Opcionális pontos ablak: YYYY-MM-DD
-    "date_to": (os.getenv("DATE_TO") or "").strip(),      # Opcionális pontos ablak: YYYY-MM-DD
+    "date_from": (os.getenv("DATE_FROM") or "").strip(),
+    "date_to": (os.getenv("DATE_TO") or "").strip(),
     "trip_duration": int(os.getenv("SEARCH_DURATION") or "1"),
     "custom_stay_days": parse_optional_int("CUSTOM_STAY_DAYS"),
     "max_budget_huf": int(os.getenv("MAX_BUDGET_HUF") or "55000"),
     "top_n_to_verify": int(os.getenv("TOP_N_VERIFY") or "2"),
-    # Célzott Fesztivál / Konkrét Város Mód
     "target_airport": (os.getenv("TARGET_AIRPORT") or "").strip().upper(),
     "target_city": (os.getenv("TARGET_CITY") or "").strip(),
     "target_dep_date": (os.getenv("TARGET_DEP_DATE") or "").strip(),
@@ -62,6 +77,68 @@ SEARCH_CONFIG = {
 }
 
 MIN_AI_SCORE = 7.0
+
+def load_active_watchlist(path: Path = WATCHLIST_PATH) -> list[dict]:
+    """Beolvassa az aktív, jövőbeli dátumú tételeket a watchlist.json fájlból."""
+    if not path.exists():
+        return []
+    try:
+        items = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"⚠️ [WATCHLIST HIBA] Nem sikerült beolvasni a {path.name} fájlt: {e}")
+        return []
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    active_items = []
+    for item in items:
+        if not item.get("active", False):
+            continue
+        dep = str(item.get("departure_date", "")).strip()
+        if not dep or not is_valid_date(dep) or dep < today_str:
+            continue
+        active_items.append(item)
+    return active_items
+
+def run_watchlist_checks(ranked_results: list):
+    """Lefuttatja az esedékes watchlist figyeléseket (pl. fesztiválok, céláras utak)."""
+    items = load_active_watchlist()
+    if not items:
+        return
+
+    print(f"\n📌 [WATCHLIST] {len(items)} db aktív megfigyelt útvonal ellenőrzése...")
+    for item in items:
+        origin = item.get("origin", SEARCH_CONFIG["origin"]).upper()
+        dest = item["destination"].upper()
+        dep_date = item["departure_date"]
+        ret_date = item.get("return_date", "")
+        check_every = int(item.get("check_every_n_days", 1))
+        target_price = int(item.get("target_price_huf", SEARCH_CONFIG["max_budget_huf"]))
+        label = item.get("name") or f"{item.get('city_name', dest)} ({dest})"
+
+        days_ago = days_since_last_check(origin, dest, dep_date, ret_date)
+        if days_ago is not None and days_ago < check_every:
+            print(f"  ⏭️ [{label}] Kihagyva (utolsó ellenőrzés: {days_ago} napja, gyakoriság: {check_every} nap).")
+            continue
+
+        print(f"  🔎 [{label}] Árellenőrzés: {origin} -> {dest} ({dep_date} -> {ret_date or 'Egyirányú'}) | Célár: {target_price:,} Ft".replace(",", " "))
+        exact_flight = fetch_flight_price(
+            origin=origin,
+            destination=dest,
+            departure_date=dep_date,
+            return_date=ret_date or None
+        )
+        if not exact_flight:
+            continue
+
+        exact_flight["city_name"] = item.get("city_name") or dest
+        exact_flight["watchlist_name"] = label
+        exact_flight["target_price_huf"] = target_price
+
+        if exact_flight["price"] <= target_price:
+            print(f"  🎯 [{label}] CÉLÁR ELÉRVE! ({exact_flight['price']} Ft <= {target_price} Ft)")
+            process_verified_flights([exact_flight], ranked_results, is_targeted=True, respect_spam_filter=True)
+        else:
+            print(f"  ⏳ [{label}] Még célár felett ({exact_flight['price']} Ft vs. célár {target_price} Ft). Ártörténet frissítve.")
 
 def resolve_target_regions(region_mode: str) -> list[str]:
     mode = region_mode.strip().upper()
@@ -82,10 +159,6 @@ def is_month_in_explore_window(month: int, now: datetime | None = None) -> bool:
     return 0 <= months_ahead <= 6
 
 def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "", now: datetime | None = None) -> list[int]:
-    """
-    Hónaplistát képez a SEARCH_PERIOD (pl. SUMMER, 6,7, JUNIUS) és az opcionális
-    DATE_FROM / DATE_TO intervallum alapján, kiszűrve a 6 hónapon túli hónapokat.
-    """
     raw = (period_str or "ANY").strip().upper()
     months: list[int] = []
 
@@ -101,9 +174,8 @@ def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "
             elif t.isdigit() and 0 <= int(t) <= 12:
                 months.append(int(t))
 
-    # Ha nincs explicit hónap/évszak, de van DATE_FROM és DATE_TO, származtassuk a lefedett hónapokat
     if (not months or months == [0]) and date_from and date_to:
-        try:
+        if is_valid_date(date_from) and is_valid_date(date_to) and date_from <= date_to:
             start_dt = datetime.strptime(date_from, "%Y-%m-%d")
             end_dt = datetime.strptime(date_to, "%Y-%m-%d")
             derived = []
@@ -115,20 +187,19 @@ def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "
                 cursor = cursor.replace(year=cursor.year + (1 if next_month > 12 else 0), month=1 if next_month > 12 else next_month)
             if derived:
                 months = derived
-        except ValueError:
-            print(f"⚠️ [FIGYELEM] Érvénytelen DATE_FROM/DATE_TO formátum (YYYY-MM-DD kell): {date_from} - {date_to}")
+        else:
+            print(f"⚠️ [FIGYELEM] Érvénytelen DATE_FROM/DATE_TO intervallum: {date_from} - {date_to}")
 
     if not months:
         return [0]
 
-    # Sorrendet megtartó deduplikáció + 6 hónapos Explore ablak ellenőrzése
     unique_months = list(dict.fromkeys(months))
     valid_months = []
     for m in unique_months:
         if is_month_in_explore_window(m, now=now):
             valid_months.append(m)
         else:
-            print(f"⏭️ [6 HÓNAPOS KORLÁT] A(z) {m}. hónap jelenleg kívül esik a Google Explore 6 hónapos ablakán (kredit megspórolva). Konkrét nyári dátumhoz használd a TARGET_AIRPORT módot!")
+            print(f"⏭️ [6 HÓNAPOS KORLÁT] A(z) {m}. hónap jelenleg kívül esik a Google Explore 6 hónapos ablakán (kredit megspórolva).")
 
     return valid_months
 
@@ -145,8 +216,13 @@ def filter_by_date_window(candidates: list[dict], date_from: str, date_to: str) 
         filtered.append(c)
     return filtered
 
-def process_verified_flights(verified_flights: list[dict], ranked_results: list, is_targeted: bool = False):
-    """Közös értékelő és riasztó logika a régiós és a célzott kereséshez."""
+def process_verified_flights(
+    verified_flights: list[dict],
+    ranked_results: list,
+    is_targeted: bool = False,
+    respect_spam_filter: bool = True
+):
+    """Közös értékelő és riasztó logika a régiós, watchlist és célzott kereséshez."""
     for flight_data in verified_flights:
         dest = flight_data["destination"]
         dep_date = flight_data["departure_date"]
@@ -156,8 +232,6 @@ def process_verified_flights(verified_flights: list[dict], ranked_results: list,
         print(f"\n📊 [ELEMZÉS - {flight_data['city_name']}] Javaslat: {analysis['recommendation']} | {analysis['reason']}")
 
         within_budget = flight_data["price"] <= SEARCH_CONFIG["max_budget_huf"]
-
-        # Célzott módban akkor is értékeljük és riportoljuk a járatot, ha WAIT vagy drágább a mediánnál
         should_evaluate = is_targeted or (analysis["is_deal"] and within_budget)
 
         if should_evaluate:
@@ -175,7 +249,10 @@ def process_verified_flights(verified_flights: list[dict], ranked_results: list,
             passes_ai = not ai_review.get("is_fallback", False) and (is_targeted or ai_review["score"] >= MIN_AI_SCORE)
 
             if passes_ai:
-                if is_targeted or should_send_alert(flight_data["origin"], dest, dep_date, ret_date, flight_data["price"]):
+                can_notify = (not respect_spam_filter) or should_send_alert(
+                    flight_data["origin"], dest, dep_date, ret_date, flight_data["price"]
+                )
+                if can_notify:
                     chart_path = generate_price_chart(flight_data)
                     flight_data["chart_path"] = chart_path
 
@@ -186,17 +263,30 @@ def process_verified_flights(verified_flights: list[dict], ranked_results: list,
         elif analysis["is_deal"]:
             print(f"⚠️ [SZŰRVE] Jó ár-érték arány, de a valós idejű ár ({flight_data['price']} Ft) meghaladja a max_budget_huf ({SEARCH_CONFIG['max_budget_huf']} Ft) keretet.")
 
+def print_quota_status():
+    used = get_monthly_api_usage()
+    limit = get_monthly_api_limit()
+    print(f"💳 [FINOPS KVÓTA] Havi SerpApi fogyasztás: {used}/{limit} kredit (maradt: {max(0, limit - used)})")
+
 def run_flexible_pipeline():
-    print("=== Flight Deal Radar: Rugalmas Dátum-, Intervallum- és Fesztiválkereső ===")
+    print("=== Flight Deal Radar: Rugalmas Dátum-, Watchlist- és Fesztiválkereső ===")
     init_db()
+    print_quota_status()
     ranked_results = []
 
-    # 1. ESET: CÉLZOTT VÁROS ÉS DÁTUM MÓD (pl. Beach, Please! Fesztivál - Bukarest OTP)
+    # 1. ESET: KÉZI CÉLZOTT VÁROS ÉS DÁTUM MÓD
     if SEARCH_CONFIG["target_airport"] and SEARCH_CONFIG["target_dep_date"]:
         airport = SEARCH_CONFIG["target_airport"]
         city = SEARCH_CONFIG["target_city"] or airport
         dep_date = SEARCH_CONFIG["target_dep_date"]
         ret_date = SEARCH_CONFIG["target_ret_date"]
+
+        if not is_valid_date(dep_date):
+            print(f"[HIBA] Érvénytelen TARGET_DEP_DATE formátum (YYYY-MM-DD szükséges): {dep_date}")
+            return
+        if ret_date and not is_valid_date(ret_date):
+            print(f"[HIBA] Érvénytelen TARGET_RET_DATE formátum (YYYY-MM-DD szükséges): {ret_date}")
+            return
 
         if not ret_date and SEARCH_CONFIG["custom_stay_days"] is not None:
             dep_dt = datetime.strptime(dep_date, "%Y-%m-%d")
@@ -211,10 +301,14 @@ def run_flexible_pipeline():
         )
         if exact_flight:
             exact_flight["city_name"] = city
-            process_verified_flights([exact_flight], ranked_results, is_targeted=True)
+            process_verified_flights([exact_flight], ranked_results, is_targeted=True, respect_spam_filter=False)
+        print_quota_status()
         return
 
-    # 2. ESET: RÉGIÓS EXPLORE KERESÉS (Hónap / Évszak / Dátumintervallum szűréssel)
+    # 2. ESET: AUTOMATIKUS WATCHLIST (watchlist.json) ELLENŐRZÉS
+    run_watchlist_checks(ranked_results)
+
+    # 3. ESET: RÉGIÓS EXPLORE KERESÉS
     target_regions = resolve_target_regions(SEARCH_CONFIG["region_mode"])
     target_months = resolve_target_months(
         SEARCH_CONFIG["period"],
@@ -224,6 +318,7 @@ def run_flexible_pipeline():
 
     if not target_months:
         print("Nincs jelenleg lekérdezhető hónap a megadott időszakban.")
+        print_quota_status()
         return
 
     for region in target_regions:
@@ -244,7 +339,6 @@ def run_flexible_pipeline():
             SEARCH_CONFIG["date_to"]
         )
 
-        # Globális ár szerinti rendezés és reptér-deduplikáció a több hónapból összefésült jelölteken
         merged_candidates.sort(key=lambda x: x["explore_price"])
         candidates = []
         seen_airports = set()
@@ -267,7 +361,7 @@ def run_flexible_pipeline():
             top_n=SEARCH_CONFIG["top_n_to_verify"],
             custom_stay_days=SEARCH_CONFIG["custom_stay_days"]
         )
-        process_verified_flights(verified_flights, ranked_results, is_targeted=False)
+        process_verified_flights(verified_flights, ranked_results, is_targeted=False, respect_spam_filter=True)
 
     if ranked_results:
         ranked_results.sort(key=lambda x: x[2]["score"], reverse=True)
@@ -275,6 +369,8 @@ def run_flexible_pipeline():
         for i, (f, a, ai) in enumerate(ranked_results, 1):
             formatted_p = f"{f['price']:,}".replace(",", " ")
             print(f"  #{i} {f['city_name']} ({f['destination']}) - AI: {ai['score']}/10 | Ár: {formatted_p} Ft ({f['departure_date']} - {f['return_date']})")
+
+    print_quota_status()
 
 if __name__ == "__main__":
     run_flexible_pipeline()
