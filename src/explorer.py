@@ -19,6 +19,17 @@ REGION_IDS = {
     "EUROPE": "/m/02j9z",
 }
 
+# Repterek, ahová Budapestről rendszeresen van reggeli ÉS esti járat (egynapos utakhoz)
+SAME_DAY_CAPABLE_AIRPORTS = {
+    "BGY", "MXP", "FCO", "CIA",  # Olaszország (Milánó, Róma)
+    "LTN", "STN", "LGW", "LHR",  # Egyesült Királyság (London)
+    "CRL", "BRU", "EIN",         # Belgium, Hollandia
+    "BVA", "ORY", "CDG",         # Franciaország (Párizs)
+    "BER", "FRA", "MUC",         # Németország
+    "BCN", "MAD",                # Spanyolország
+    "OTP",                       # Románia (Bukarest)
+}
+
 def discover_cheapest_destinations(
     origin: str = "BUD",
     region_key: str = "GREECE",
@@ -99,11 +110,18 @@ def discover_cheapest_destinations(
 
 def deep_check_top_candidates(candidates: list[dict], top_n: int = 3, custom_stay_days: int = None) -> list[dict]:
     """
-    Ha custom_stay_days meg van adva (pl. 0 = egynapos út, 2 = 2 nap, 3 = 3 nap),
-    akkor az Explore által talált legolcsóbb odautazási dátumhoz hozzáadja a kért napokat.
+    Ha custom_stay_days == 0 (egynapos mód), automatikusan kiszűri azokat a kis reptereket,
+    ahová nincs napi két járat, így csak a valódi hubokat (pl. BGY, CIA, LTN) vizsgálja.
     """
+    pool = candidates
+    if custom_stay_days == 0:
+        hub_only = [c for c in candidates if c["destination"] in SAME_DAY_CAPABLE_AIRPORTS]
+        if hub_only:
+            print(f"☀️🌙 [EGYNAPOS HUB SZŰRŐ] {len(candidates)} reptérből {len(hub_only)} napi több járatos hub maradt: {[c['destination'] for c in hub_only]}")
+            pool = hub_only
+
     verified_flights = []
-    for item in candidates[:top_n]:
+    for item in pool[:top_n]:
         dep_date = item["departure_date"]
         ret_date = item["return_date"]
 
