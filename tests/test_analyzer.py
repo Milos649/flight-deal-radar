@@ -14,7 +14,7 @@ import database
 from analyzer import evaluate_price_deal
 from database import get_deterministic_daily_cost, DEFAULT_DAILY_COST_EUR
 from fx_rates import calculate_total_trip_cost
-from main import resolve_target_months, filter_by_date_window, load_active_watchlist
+from main import resolve_target_months, resolve_target_regions, filter_by_date_window, load_active_watchlist
 
 class TestFlightRadarPipeline(unittest.TestCase):
 
@@ -158,6 +158,84 @@ class TestFlightRadarPipeline(unittest.TestCase):
             active = load_active_watchlist(wl_path)
             self.assertEqual(len(active), 1)
             self.assertEqual(active[0]["name"], "Aktiv Jovo")
+
+    def test_resolve_target_regions_watchlist_only(self):
+        self.assertEqual(resolve_target_regions("WATCHLIST_ONLY"), [])
+        self.assertEqual(resolve_target_regions("NONE"), [])
+        self.assertEqual(resolve_target_regions("OFF"), [])
+        self.assertEqual(resolve_target_regions("ITALY,SPAIN"), ["ITALY", "SPAIN"])
+
+    def test_watchlist_price_change_alert_lifecycle(self):
+        """Teszteli az első mérést, kis ingadozást, esést, drágulást és célár-átlépést."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_db = Path(tmpdir) / "test_wl.db"
+            with patch.object(database, "DB_PATH", temp_db):
+                database.init_db()
+                args = ("BUD", "OTP", "2027-07-07", "2027-07-12")
+
+                # 1. Első mérés célár felett -> INITIAL riasztás
+                r1 = database.evaluate_watchlist_alert(*args, current_price=60000, target_price=45000)
+                self.assertTrue(r1["should_notify"])
+                self.assertEqual(r1["event_type"], "INITIAL")
+                database.record_alert_sent(*args, 60000)
+
+                # 2. Kis ingadozás (-1000 Ft / -1.7%) -> nincs riasztás
+                r2 = database.evaluate_watchlist_alert(*args, current_price=59000, target_price=45000)
+                self.assertFalse(r2["should_notify"])
+                self.assertEqual(r2["event_type"], "UNCHANGED")
+
+                # 3. Lényeges áresés (-3000 Ft az utolsó riasztáshoz képest) -> PRICE_DROP
+                r3 = database.evaluate_watchlist_alert(*args, current_price=57000, target_price=45000)
+                self.assertTrue(r3["should_notify"])
+                self.assertEqual(r3["event_type"], "PRICE_DROP")
+                self.assertEqual(r3["diff_huf"], -3000)
+                database.record_alert_sent(*args, 57000)
+
+                # 4. Lényeges drágulás (+4000 Ft) -> PRICE_RISE
+                r4 = database.evaluate_watchlist_alert(*args, current_price=61000, target_price=45000)
+                self.assertTrue(r4["should_notify"])
+                self.assertEqual(r4["event_type"], "PRICE_RISE")
+                self.assertEqual(r4["diff_huf"], 4000)
+                database.record_alert_sent(*args, 46000)
+
+                # 5. Célár átlépése kisebb (-1500 Ft) eséssel is -> TARGET_REACHED
+                r5 = database.evaluate_watchlist_alert(*args, current_price=44500, target_price=45000)
+                self.assertTrue(r5["should_notify"])
+                self.assertEqual(r5["event_type"], "TARGET_REACHED")
+                database.record_alert_sent(*args, 44500)
+
+                # 6. Változatlan ár célár alatt -> nincs spam
+                r6 = database.evaluate_watchlist_alert(*args, current_price=44500, target_price=45000)
+                self.assertFalse(r6["should_notify"])
+
+                # 7. További jelentős esés célár alatt -> TARGET_DROP
+                r7 = database.evaluate_watchlist_alert(*args, current_price=40000, target_price=45000)
+                self.assertTrue(r7["should_notify"])
+                self.assertEqual(r7["event_type"], "TARGET_DROP")
+
+    def test_days_since_last_check_uses_calendar_date(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_db = Path(tmpdir) / "test_days.db"
+            with patch.object(database, "DB_PATH", temp_db):
+                database.init_db()
+                with database.get_db() as conn:
+                    conn.execute("""
+                        INSERT INTO price_history
+                        (origin, destination, departure_date, return_date, airline, price_huf, days_before_departure, scraped_date)
+                        VALUES ('BUD', 'OTP', '2027-07-07', '2027-07-12', 'Wizz Air', 52000, 200, DATE('now', '-1 day'))
+                    """)
+                self.assertEqual(database.days_since_last_check("BUD", "OTP", "2027-07-07", "2027-07-12"), 1)
+
+    def test_project_watchlist_has_active_bud_otp(self):
+        items = load_active_watchlist(ROOT_DIR / "watchlist.json")
+        self.assertTrue(any(
+            i["origin"] == "BUD"
+            and i["destination"] == "OTP"
+            and i["departure_date"] == "2027-07-07"
+            and i["return_date"] == "2027-07-12"
+            and i["check_every_n_days"] == 1
+            for i in items
+        ))
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,10 @@
     "departure_date": "2027-07-07",
     "return_date": "2027-07-12",
     "target_price_huf": 45000,
-    "check_every_n_days": 3,
-    "active": false
+    "check_every_n_days": 1,
+    "min_change_huf": 2000,
+    "min_change_pct": 5.0,
+    "notify_on_price_change": true,
+    "active": true
   }
 ]

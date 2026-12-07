@@ -6,11 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       search_region:
-        description: 'Régió (AUTO_ROTATE, ITALY, GREECE, SPAIN, ROMANIA, PORTUGAL, FRANCE, UK, EUROPE)'
+        description: 'Régió (WATCHLIST_ONLY = csak figyelőlista, vagy AUTO_ROTATE, ITALY, GREECE, SPAIN, ...)'
         required: false
-        default: 'AUTO_ROTATE'
+        default: 'WATCHLIST_ONLY'
         type: choice
         options:
+          - WATCHLIST_ONLY
           - AUTO_ROTATE
           - ITALY
           - GREECE
@@ -107,7 +108,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SEARCH_REGION: ${{ github.event.inputs.search_region || 'AUTO_ROTATE' }}
+          SEARCH_REGION: ${{ github.event.inputs.search_region || 'WATCHLIST_ONLY' }}
           SEARCH_PERIOD: ${{ github.event.inputs.search_period || 'ANY' }}
           DATE_FROM: ${{ github.event.inputs.date_from || '' }}
           DATE_TO: ${{ github.event.inputs.date_to || '' }}

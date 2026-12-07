@@ -9,9 +9,9 @@ Kétfázisú, adatvezérelt repülőjegy-kutató és döntéstámogató ETL pipe
 1. **Kétlépcsős API Optimalizáció & FinOps Kvóta-őr (`explorer.py`, `database.py`):**
    - Az 1. fázis 1etlen `google_travel_explore` hívással (Google Knowledge Graph ID alapján) lehúzza egy teljes ország legolcsóbb közvetlen járatait, majd `IATA` kód szerint deduplikálja őket.
    - Az `AUTO_ROTATE` mód napi ciklusban forgatja a régiókat (`ITALY`, `GREECE`, `SPAIN`), a beépített SQLite **`api_usage` FinOps vészfék** pedig valós időben számolja a havi SerpApi fogyasztást és megállítja a hívásokat a havi keret (`MONTHLY_API_LIMIT=95`) elérésekor.
-2. **Egynapos (Reggel oda – Este vissza), Egyéni Hosszúságú és Fesztivál Mód (`ingestion.py`, `watchlist.json`):**
+2. **Egynapos (Reggel oda – Este vissza), Egyéni Hosszúságú és Fesztivál/Árváltozás Figyelő Mód (`ingestion.py`, `watchlist.json`):**
    - `CUSTOM_STAY_DAYS=0` esetén automatikusan aktív a reggeli indulási (`04:00–12:00`) és esti visszaút (`17:00–24:00`) idősáv-szűrő.
-   - A `watchlist.json` segítségével konkrét események (pl. nyári fesztiválok) céláras, több naponta ismétlődő automatikus követése is megoldott anélkül, hogy kódot kellene módosítani.
+   - A `watchlist.json` segítségével konkrét események (pl. nyári fesztiválok) napi automatikus követése, árváltozás-riasztása (`min_change_huf`, `min_change_pct`) és céláras figyelése is megoldott anélkül, hogy kódot kellene módosítani. `SEARCH_REGION=WATCHLIST_ONLY` esetén kizárólag a figyelőlista fut.
 3. **Cold-Start Hibrid Árelemző & Élő Teljes Költségkalkulátor (`analyzer.py`, `fx_rates.py`):**
    - Összefésüli a Google Flights 60 napos ártörténetét (`price_insights`) a lokális SQLite idősorral (`price_history`), így az 1. naptól megbízható mediánt számol.
    - Ingyenes ECB/Frankfurter árfolyam-API segítségével a repjegyhez hozzáadja a Numbeo-alapú kinti napi költségindexet a pontos éjszakák számára vetítve, megadva a **teljes becsült utazási büdzsét forintban**.
@@ -65,7 +65,7 @@ TELEGRAM_CHAT_ID=your_telegram_chat_id
 
 # Opcionális szűrők és kvóta
 SEARCH_ORIGIN=BUD
-SEARCH_REGION=AUTO_ROTATE
+SEARCH_REGION=WATCHLIST_ONLY
 SEARCH_PERIOD=ANY
 DATE_FROM=
 DATE_TO=

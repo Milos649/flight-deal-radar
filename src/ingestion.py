@@ -55,10 +55,11 @@ def fetch_flight_price(origin: str, destination: str, departure_date: str, retur
         print(f"Nincs találat erre: {origin} -> {destination} ({departure_date})")
         return None
 
-    cheapest = best_flights[0]
-    price = cheapest.get("price")
-    if not price:
+    priced_flights = [f for f in best_flights if f.get("price")]
+    if not priced_flights:
         return None
+    cheapest = min(priced_flights, key=lambda f: f["price"])
+    price = cheapest["price"]
 
     flights_segments = cheapest.get("flights", [])
     airline = flights_segments[0].get("airline", "Ismeretlen") if flights_segments else "Ismeretlen"

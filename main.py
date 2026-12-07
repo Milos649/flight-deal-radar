@@ -16,6 +16,7 @@ from database import (
     get_monthly_api_usage,
     get_monthly_api_limit,
     days_since_last_check,
+    evaluate_watchlist_alert,
 )
 from explorer import discover_cheapest_destinations, deep_check_top_candidates
 from ingestion import fetch_flight_price
@@ -62,7 +63,7 @@ def is_valid_date(date_str: str) -> bool:
 
 SEARCH_CONFIG = {
     "origin": os.getenv("SEARCH_ORIGIN") or "BUD",
-    "region_mode": os.getenv("SEARCH_REGION") or "AUTO_ROTATE",
+    "region_mode": os.getenv("SEARCH_REGION") or "WATCHLIST_ONLY",
     "period": os.getenv("SEARCH_PERIOD") or os.getenv("SEARCH_MONTH") or "ANY",
     "date_from": (os.getenv("DATE_FROM") or "").strip(),
     "date_to": (os.getenv("DATE_TO") or "").strip(),
@@ -113,6 +114,9 @@ def run_watchlist_checks(ranked_results: list):
         ret_date = item.get("return_date", "")
         check_every = int(item.get("check_every_n_days", 1))
         target_price = int(item.get("target_price_huf", SEARCH_CONFIG["max_budget_huf"]))
+        min_change_huf = int(item.get("min_change_huf", 2000))
+        min_change_pct = float(item.get("min_change_pct", 5.0))
+        notify_on_price_change = bool(item.get("notify_on_price_change", True))
         label = item.get("name") or f"{item.get('city_name', dest)} ({dest})"
 
         days_ago = days_since_last_check(origin, dest, dep_date, ret_date)
@@ -134,14 +138,53 @@ def run_watchlist_checks(ranked_results: list):
         exact_flight["watchlist_name"] = label
         exact_flight["target_price_huf"] = target_price
 
-        if exact_flight["price"] <= target_price:
-            print(f"  🎯 [{label}] CÉLÁR ELÉRVE! ({exact_flight['price']} Ft <= {target_price} Ft)")
-            process_verified_flights([exact_flight], ranked_results, is_targeted=True, respect_spam_filter=True)
+        wl_decision = evaluate_watchlist_alert(
+            origin=origin,
+            destination=dest,
+            dep_date=dep_date,
+            ret_date=ret_date,
+            current_price=exact_flight["price"],
+            target_price=target_price,
+            min_change_huf=min_change_huf,
+            min_change_pct=min_change_pct,
+            notify_on_price_change=notify_on_price_change,
+        )
+        exact_flight["watchlist_alert"] = wl_decision
+
+        if wl_decision["should_notify"]:
+            evt = wl_decision["event_type"]
+            prev = wl_decision["previous_price"]
+            diff = wl_decision["diff_huf"]
+            pct = wl_decision["diff_pct"]
+            if prev is not None and diff is not None:
+                sign = "+" if diff > 0 else ""
+                print(f"  🔔 [{label}] RIASZTÁS ({evt}): {prev} Ft -> {exact_flight['price']} Ft ({sign}{diff} Ft / {sign}{pct}%)")
+            else:
+                print(f"  🔔 [{label}] RIASZTÁS ({evt}): {exact_flight['price']} Ft (célár: {target_price} Ft)")
+            process_verified_flights(
+                [exact_flight],
+                ranked_results,
+                is_targeted=True,
+                respect_spam_filter=False,
+                allow_ai_fallback=True,
+            )
         else:
-            print(f"  ⏳ [{label}] Még célár felett ({exact_flight['price']} Ft vs. célár {target_price} Ft). Ártörténet frissítve.")
+            prev = wl_decision["previous_price"]
+            diff = wl_decision["diff_huf"]
+            if prev is not None and diff is not None:
+                sign = "+" if diff > 0 else ""
+                print(
+                    f"  ⏳ [{label}] Nincs lényeges árváltozás ({exact_flight['price']} Ft vs. utolsó riasztás {prev} Ft, "
+                    f"{sign}{diff} Ft). Ártörténet frissítve."
+                )
+            else:
+                print(f"  ⏳ [{label}] Még célár felett ({exact_flight['price']} Ft vs. célár {target_price} Ft). Ártörténet frissítve.")
 
 def resolve_target_regions(region_mode: str) -> list[str]:
     mode = region_mode.strip().upper()
+    if mode in ("", "NONE", "OFF", "WATCHLIST_ONLY"):
+        print("📌 [WATCHLIST_ONLY] Régiós Explore keresés kikapcsolva – csak a figyelőlista fut.")
+        return []
     if mode == "AUTO_ROTATE":
         day_of_year = datetime.now().timetuple().tm_yday
         selected = ROTATION_POOL[day_of_year % len(ROTATION_POOL)]
@@ -220,7 +263,8 @@ def process_verified_flights(
     verified_flights: list[dict],
     ranked_results: list,
     is_targeted: bool = False,
-    respect_spam_filter: bool = True
+    respect_spam_filter: bool = True,
+    allow_ai_fallback: bool = False,
 ):
     """Közös értékelő és riasztó logika a régiós, watchlist és célzott kereséshez."""
     for flight_data in verified_flights:
@@ -246,7 +290,9 @@ def process_verified_flights(
             if not ai_review.get("is_fallback", False):
                 ranked_results.append((flight_data, analysis, ai_review))
 
-            passes_ai = not ai_review.get("is_fallback", False) and (is_targeted or ai_review["score"] >= MIN_AI_SCORE)
+            passes_ai = allow_ai_fallback or (
+                not ai_review.get("is_fallback", False) and (is_targeted or ai_review["score"] >= MIN_AI_SCORE)
+            )
 
             if passes_ai:
                 can_notify = (not respect_spam_filter) or should_send_alert(
@@ -310,6 +356,10 @@ def run_flexible_pipeline():
 
     # 3. ESET: RÉGIÓS EXPLORE KERESÉS
     target_regions = resolve_target_regions(SEARCH_CONFIG["region_mode"])
+    if not target_regions:
+        print_quota_status()
+        return
+
     target_months = resolve_target_months(
         SEARCH_CONFIG["period"],
         date_from=SEARCH_CONFIG["date_from"],

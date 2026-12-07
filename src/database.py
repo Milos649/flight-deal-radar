@@ -123,17 +123,109 @@ def can_make_api_call(limit: int | None = None) -> bool:
     return True
 
 def days_since_last_check(origin: str, destination: str, dep_date: str, ret_date: str = "") -> int | None:
-    """Visszaadja, hány napja ellenőriztük utoljára ezt az útvonalat a price_history alapján."""
+    """Visszaadja, hány naptári napja ellenőriztük utoljára ezt az útvonalat a price_history alapján."""
     ret_key = ret_date or ""
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT CAST((JULIANDAY('now') - JULIANDAY(MAX(scraped_at))) AS INTEGER)
+            SELECT CAST(ROUND(JULIANDAY(DATE('now')) - JULIANDAY(MAX(scraped_date))) AS INTEGER)
             FROM price_history
             WHERE origin = ? AND destination = ? AND departure_date = ? AND return_date = ?
         """, (origin, destination, dep_date, ret_key))
         row = cursor.fetchone()
         return row[0] if row and row[0] is not None else None
+
+def get_last_alerted_price(origin: str, destination: str, dep_date: str, ret_date: str = "") -> int | None:
+    """Visszaadja az adott útvonalra utoljára Telegramon kiküldött árat."""
+    ret_key = ret_date or ""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT last_alerted_price
+            FROM sent_alerts
+            WHERE origin = ? AND destination = ? AND departure_date = ? AND return_date = ?
+        """, (origin, destination, dep_date, ret_key))
+        row = cursor.fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
+def evaluate_watchlist_alert(
+    origin: str,
+    destination: str,
+    dep_date: str,
+    ret_date: str,
+    current_price: int,
+    target_price: int,
+    min_change_huf: int = 2000,
+    min_change_pct: float = 5.0,
+    notify_on_price_change: bool = True,
+) -> dict:
+    """
+    Eldönti, hogy egy watchlist tételnél kell-e riasztani:
+    - Első mérésnél (ha notify_on_price_change aktív, vagy ha célár alatt van)
+    - Ha az ár átlépi lefelé a célárat
+    - Ha az ár lényegesen megváltozott az utolsó értesítéshez képest (>= min_change_huf vagy >= min_change_pct)
+    """
+    last_price = get_last_alerted_price(origin, destination, dep_date, ret_date)
+
+    if last_price is None:
+        if current_price <= target_price:
+            return {
+                "should_notify": True,
+                "event_type": "TARGET_REACHED",
+                "previous_price": None,
+                "diff_huf": None,
+                "diff_pct": None,
+                "target_price_huf": target_price,
+            }
+        if notify_on_price_change:
+            return {
+                "should_notify": True,
+                "event_type": "INITIAL",
+                "previous_price": None,
+                "diff_huf": None,
+                "diff_pct": None,
+                "target_price_huf": target_price,
+            }
+        return {
+            "should_notify": False,
+            "event_type": "ABOVE_TARGET",
+            "previous_price": None,
+            "diff_huf": None,
+            "diff_pct": None,
+            "target_price_huf": target_price,
+        }
+
+    diff_huf = current_price - last_price
+    diff_pct = round((diff_huf / last_price) * 100, 1) if last_price > 0 else 0.0
+    crossed_below_target = (current_price <= target_price) and (last_price > target_price)
+    significant_change = (abs(diff_huf) >= min_change_huf) or (abs(diff_pct) >= min_change_pct)
+
+    if crossed_below_target:
+        event_type = "TARGET_REACHED"
+        should_notify = True
+    elif notify_on_price_change and significant_change:
+        if current_price <= target_price and diff_huf < 0:
+            event_type = "TARGET_DROP"
+        elif diff_huf < 0:
+            event_type = "PRICE_DROP"
+        else:
+            event_type = "PRICE_RISE"
+        should_notify = True
+    elif not notify_on_price_change and current_price <= target_price:
+        should_notify = should_send_alert(origin, destination, dep_date, ret_date, current_price)
+        event_type = "TARGET_REACHED" if should_notify else "UNCHANGED"
+    else:
+        event_type = "UNCHANGED"
+        should_notify = False
+
+    return {
+        "should_notify": should_notify,
+        "event_type": event_type,
+        "previous_price": last_price,
+        "diff_huf": diff_huf,
+        "diff_pct": diff_pct,
+        "target_price_huf": target_price,
+    }
 
 def should_send_alert(origin: str, destination: str, dep_date: str, ret_date: str, current_price: int, cooldown_days: int = 7) -> bool:
     ret_key = ret_date or ""
