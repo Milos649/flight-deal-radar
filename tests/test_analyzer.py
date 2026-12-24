@@ -1,16 +1,22 @@
 import json
+import os
+import sqlite3
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(ROOT_DIR))
 sys.path.append(str(ROOT_DIR / "src"))
 
+import ai_evaluator
 import database
+import ingestion
+import notifier
+import visualizer
 from analyzer import evaluate_price_deal
 from database import get_deterministic_daily_cost, DEFAULT_DAILY_COST_EUR
 from fx_rates import calculate_total_trip_cost
@@ -236,6 +242,192 @@ class TestFlightRadarPipeline(unittest.TestCase):
             and i["check_every_n_days"] == 1
             for i in items
         ))
+
+    @patch("analyzer.get_local_price_history")
+    def test_no_false_buy_on_cold_start_without_insights(self, mock_local_history):
+        """Ha nincs Google price_insights és csak a most mentett 1 db mérés létezik, ne adjon téves BUY_NOW-t."""
+        mock_local_history.return_value = [52000]
+        flight_data = {
+            "origin": "BUD",
+            "destination": "OTP",
+            "departure_date": "2027-07-07",
+            "return_date": "2027-07-12",
+            "price": 52000,
+            "days_left": 190,
+            "price_insights": {},
+        }
+        result = evaluate_price_deal(flight_data)
+        self.assertFalse(result["is_deal"])
+        self.assertEqual(result["recommendation"], "WAIT")
+
+    @patch("analyzer.get_local_price_history")
+    def test_buy_now_from_accumulated_local_history_without_insights(self, mock_local_history):
+        """Több napnyi lokális mérés után Google price_insights nélkül is felismeri a valódi áresést."""
+        mock_local_history.return_value = [60000, 58000, 48000]
+        flight_data = {
+            "origin": "BUD",
+            "destination": "OTP",
+            "departure_date": "2027-07-07",
+            "return_date": "2027-07-12",
+            "price": 48000,
+            "days_left": 120,
+            "price_insights": {},
+        }
+        result = evaluate_price_deal(flight_data)
+        self.assertTrue(result["is_deal"])
+        self.assertEqual(result["recommendation"], "BUY_NOW")
+        self.assertGreaterEqual(result["discount_pct"], 15.0)
+
+    def test_resolve_target_months_far_future_date_range_skipped(self):
+        """13 hónappal későbbi DATE_FROM/DATE_TO ne tévessze össze a jövő évi hónapot az ideivel."""
+        aug_2026 = datetime(2026, 8, 1)
+        self.assertEqual(
+            resolve_target_months("ANY", date_from="2027-09-01", date_to="2027-09-15", now=aug_2026),
+            [],
+        )
+        self.assertEqual(
+            resolve_target_months("ANY", date_from="2026-10-01", date_to="2026-11-10", now=aug_2026),
+            [10, 11],
+        )
+
+    def test_ai_cache_isolated_by_airline_and_legacy_db_migrated(self):
+        """Régi (2 kulcsos) destination_evaluations tábla automatikus migrációja és légitársaság-izoláció."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_db = Path(tmpdir) / "legacy_flights.db"
+            conn = sqlite3.connect(temp_db)
+            conn.execute("""
+                CREATE TABLE destination_evaluations (
+                    destination TEXT NOT NULL,
+                    travel_month INTEGER NOT NULL,
+                    ai_score REAL NOT NULL,
+                    ai_summary TEXT NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (destination, travel_month)
+                )
+            """)
+            conn.execute(
+                "INSERT INTO destination_evaluations (destination, travel_month, ai_score, ai_summary) VALUES (?, ?, ?, ?)",
+                ("BCN", 7, 8.0, json.dumps({"score": 8.0, "news_alert": "Legacy OK"})),
+            )
+            conn.commit()
+            conn.close()
+
+            with patch.object(database, "DB_PATH", temp_db):
+                database.init_db()
+                ai_evaluator.save_evaluation_to_cache(
+                    "BCN", 7, {"score": 4.0, "news_alert": "Wizz sztrájk"}, airline_key="WIZZ AIR"
+                )
+                ai_evaluator.save_evaluation_to_cache(
+                    "BCN", 7, {"score": 8.5, "news_alert": "Ryanair zavartalan"}, airline_key="RYANAIR"
+                )
+
+                wizz_cached = ai_evaluator.get_cached_evaluation("BCN", 7, "WIZZ AIR")
+                ryan_cached = ai_evaluator.get_cached_evaluation("BCN", 7, "RYANAIR")
+                legacy_cached = ai_evaluator.get_cached_evaluation("BCN", 7, "")
+
+                self.assertEqual(wizz_cached["score"], 4.0)
+                self.assertEqual(ryan_cached["score"], 8.5)
+                self.assertEqual(legacy_cached["score"], 8.0)
+
+    def test_ai_configured_models_env_override_and_missing_key_fast_fallback(self):
+        with patch.dict(os.environ, {"GEMINI_MODELS": "gemini-custom-1, gemini-custom-2", "GEMINI_API_KEY": ""}, clear=False):
+            self.assertEqual(ai_evaluator.get_configured_models(), ["gemini-custom-1", "gemini-custom-2"])
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with patch.object(database, "DB_PATH", Path(tmpdir) / "ai_test.db"):
+                    database.init_db()
+                    res = ai_evaluator.evaluate_destination("OTP", "2027-07-07", city_name="Bukarest", airline="Wizz Air")
+                    self.assertTrue(res["is_fallback"])
+                    self.assertEqual(res["score"], 0.0)
+
+    @patch("ingestion.requests.get")
+    def test_ingestion_days_left_calendar_date_and_outbound_schedule(self, mock_get):
+        tomorrow_str = (datetime.now().date() + timedelta(days=1)).strftime("%Y-%m-%d")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "best_flights": [{
+                "price": 19900,
+                "total_duration": 95,
+                "flights": [{
+                    "airline": "Wizz Air",
+                    "departure_airport": {"time": f"{tomorrow_str} 06:15"},
+                    "arrival_airport": {"time": f"{tomorrow_str} 08:50"},
+                }],
+            }],
+            "price_insights": {},
+        }
+        mock_get.return_value = mock_resp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "ing_test.db"):
+                database.init_db()
+                flight = ingestion.fetch_flight_price("BUD", "OTP", tomorrow_str)
+                self.assertIsNotNone(flight)
+                self.assertEqual(flight["days_left"], 1)
+                self.assertIn("06:15->08:50", flight["duration_str"])
+
+    def test_visualizer_date_specific_filename_and_current_price(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            with patch.object(database, "DB_PATH", tmp_path / "data" / "vis_test.db"), \
+                 patch.object(visualizer, "BASE_DIR", tmp_path):
+                database.init_db()
+                chart_file = visualizer.generate_price_chart({
+                    "origin": "BUD",
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "price": 43500,
+                    "median_price": 50000,
+                    "target_price_huf": 45000,
+                    "price_insights": {"price_history": [[1700000000, 52000], [1700086400, 49000]]},
+                })
+                self.assertTrue(os.path.exists(chart_file))
+                self.assertTrue(chart_file.endswith("chart_BUD_OTP_2027-07-07_2027-07-12.png"))
+
+    @patch("notifier.requests.post")
+    def test_notifier_links_photo_reply_and_one_way_url(self, mock_post):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_chart = Path(tmpdir) / "dummy.png"
+            dummy_chart.write_bytes(b"PNGDATA")
+
+            photo_resp = MagicMock()
+            photo_resp.status_code = 200
+            photo_resp.json.return_value = {"ok": True, "result": {"message_id": 777}}
+
+            text_resp = MagicMock()
+            text_resp.status_code = 200
+
+            mock_post.side_effect = [photo_resp, text_resp]
+
+            with patch.object(notifier, "TELEGRAM_TOKEN", "test_token"), \
+                 patch.object(notifier, "TELEGRAM_CHAT_ID", "12345"), \
+                 patch("notifier.calculate_total_trip_cost", return_value={
+                     "nights": None, "is_same_day": False, "daily_eur": 55,
+                     "eur_huf_rate": 400.0, "is_live_fx": True,
+                     "stay_cost_eur": None, "stay_cost_huf": None, "total_cost_huf": 18000,
+                 }):
+                ok = notifier.send_telegram_alert(
+                    flight={
+                        "origin": "BUD",
+                        "destination": "OTP",
+                        "city_name": "Bukarest",
+                        "departure_date": "2027-07-07",
+                        "return_date": "",
+                        "price": 18000,
+                        "airline": "Wizz Air",
+                        "duration_str": "1ó 35p (Odaút: 06:15->08:50, Közvetlen)",
+                        "days_left": 100,
+                        "chart_path": str(dummy_chart),
+                    },
+                    analysis={"median_price": 24000, "discount_pct": 25.0, "recommendation": "BUY_NOW", "reason": "Teszt"},
+                    ai_review={"score": 8.5, "is_fallback": False, "weather_vibe": "Napos", "news_alert": "OK", "pros": ["Olcsó"], "cons": ["Nincs"], "summary_hu": "Ajánlott."},
+                )
+                self.assertTrue(ok)
+                self.assertEqual(mock_post.call_count, 2)
+                sent_payload = mock_post.call_args_list[1].kwargs["json"]
+                self.assertEqual(sent_payload["reply_to_message_id"], 777)
+                self.assertIn("%20one%20way", sent_payload["text"])
 
 if __name__ == "__main__":
     unittest.main()

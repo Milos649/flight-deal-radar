@@ -18,7 +18,7 @@ Kétfázisú, adatvezérelt repülőjegy-kutató és döntéstámogató ETL pipe
 4. **Strukturált AI Értékelő + Élő Hír Radar (`news_radar.py`, `ai_evaluator.py`):**
    - Elmúlt 14 napi Google News RSS szalagcímek (sztrájkok, viharok) + Pydantic (`DestinationReview`) validált Gemini kimenet 24 órás SQLite Cache TTL-lel és biztonságos `score=0.0` fallbackkel.
 5. **CI/CD Automatizálás & Állapotmegőrzés (`.github/workflows/radar.yml`):**
-   - Napi ütemezett futás (08:00 CET) + interaktív, 10 paraméteres `workflow_dispatch` vezérlőpult, minden futás előtt automatikus mockolt unit tesztekkel (`11 tests`) és `actions/cache@v4` SQLite adatbázis-átörökítéssel.
+   - Napi ütemezett futás (08:00 CET) + interaktív, 10 paraméteres `workflow_dispatch` vezérlőpult, minden futás előtt automatikus mockolt unit tesztekkel (`23 tests`), hibatűrő `actions/cache/save@v4` SQLite adatbázis-átörökítéssel és 30 napos artifact biztonsági mentéssel.
 
 ---
 
@@ -74,6 +74,9 @@ CUSTOM_STAY_DAYS=AUTO
 MAX_BUDGET_HUF=55000
 TOP_N_VERIFY=2
 MONTHLY_API_LIMIT=95
+# GEMINI_MODELS=gemini-3.1-flash-lite,gemini-3.8-flash
+# ALLOW_AI_FALLBACK_ALERTS=false
+# FETCH_RETURN_SCHEDULE=false
 ```
 
 ### Tesztek és indítás

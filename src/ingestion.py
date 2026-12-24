@@ -7,6 +7,41 @@ from database import get_db, can_make_api_call, log_api_call
 load_dotenv()
 SERPAPI_KEY = os.getenv("SERPAPI_KEY")
 
+def _extract_time_only(raw_time: str) -> str:
+    """'2027-07-07 06:15' -> '06:15' (ha csak óra:perc, vagy üres, biztonságosan visszaadja)."""
+    parts = (raw_time or "").strip().split()
+    return parts[-1] if parts else ""
+
+def _format_leg_schedule(segments: list[dict]) -> str:
+    if not segments:
+        return ""
+    dep_t = _extract_time_only(segments[0].get("departure_airport", {}).get("time", ""))
+    arr_t = _extract_time_only(segments[-1].get("arrival_airport", {}).get("time", ""))
+    if dep_t and arr_t:
+        return f"{dep_t}->{arr_t}"
+    return dep_t or arr_t
+
+def _fetch_return_leg_schedule(base_params: dict, departure_token: str) -> str:
+    """Opcionális (1 extra SerpApi kredit): pontos visszaúti menetrend lekérése departure_token-nel."""
+    if not departure_token or not can_make_api_call():
+        return ""
+    ret_params = dict(base_params)
+    ret_params["departure_token"] = departure_token
+    ret_params.pop("outbound_times", None)
+    try:
+        resp = requests.get("https://serpapi.com/search.json", params=ret_params, timeout=15)
+        resp.raise_for_status()
+        log_api_call("google_flights_return")
+        ret_data = resp.json()
+        ret_flights = ret_data.get("best_flights", []) + ret_data.get("other_flights", [])
+        priced_ret = [f for f in ret_flights if f.get("price")]
+        if not priced_ret:
+            return ""
+        cheapest_ret = min(priced_ret, key=lambda f: f["price"])
+        return _format_leg_schedule(cheapest_ret.get("flights", []))
+    except requests.RequestException:
+        return ""
+
 def fetch_flight_price(origin: str, destination: str, departure_date: str, return_date: str = None, max_stops: int = 1):
     if not can_make_api_call():
         return None
@@ -20,7 +55,7 @@ def fetch_flight_price(origin: str, destination: str, departure_date: str, retur
         "stops": str(max_stops),
         "currency": "HUF",
         "hl": "hu",
-        "api_key": SERPAPI_KEY
+        "api_key": os.getenv("SERPAPI_KEY") or SERPAPI_KEY
     }
 
     is_same_day = bool(return_date and return_date == departure_date)
@@ -63,17 +98,25 @@ def fetch_flight_price(origin: str, destination: str, departure_date: str, retur
 
     flights_segments = cheapest.get("flights", [])
     airline = flights_segments[0].get("airline", "Ismeretlen") if flights_segments else "Ismeretlen"
-    dep_time_str = flights_segments[0].get("departure_airport", {}).get("time", "") if flights_segments else ""
+    outbound_sched = _format_leg_schedule(flights_segments)
+    if not outbound_sched and flights_segments:
+        outbound_sched = flights_segments[0].get("departure_airport", {}).get("time", "")
 
     stops_count = max(0, len(flights_segments) - 1)
     total_duration_min = cheapest.get("total_duration", 0)
     hours, mins = divmod(total_duration_min, 60)
 
+    return_sched = ""
+    if return_date and (os.getenv("FETCH_RETURN_SCHEDULE") or "").strip().lower() in ("1", "true", "yes"):
+        return_sched = _fetch_return_leg_schedule(params, cheapest.get("departure_token", ""))
+
+    return_part = f", Visszaút: {return_sched}" if return_sched else (", Vissza: 17:00-23:59 sáv" if is_same_day else "")
     day_trip_tag = " [1 NAPOS: Reggel-Este]" if is_same_day else ""
-    duration_str = f"{hours}ó {mins}p (Odaút: {dep_time_str}, {'Közvetlen' if stops_count == 0 else f'{stops_count} átszállás'}){day_trip_tag}"
+    stops_label = "Közvetlen" if stops_count == 0 else f"{stops_count} átszállás"
+    duration_str = f"{hours}ó {mins}p (Odaút: {outbound_sched}{return_part}, {stops_label}){day_trip_tag}"
 
     dep_dt = datetime.strptime(departure_date, "%Y-%m-%d")
-    days_left = (dep_dt - datetime.now()).days
+    days_left = (dep_dt.date() - datetime.now().date()).days
     price_insights = data.get("price_insights", {})
 
     save_price(origin, destination, departure_date, return_date, airline, price, days_left)

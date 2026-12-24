@@ -95,7 +95,8 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: SQLite adatbázis (data/flights.db) visszatöltése Cache-ből
-        uses: actions/cache@v4
+        id: restore-db
+        uses: actions/cache/restore@v4
         with:
           path: data/flights.db
           key: flights-db-${{ github.run_id }}
@@ -119,3 +120,19 @@ jobs:
           TARGET_DEP_DATE: ${{ github.event.inputs.target_dep_date || '' }}
           TARGET_RET_DATE: ${{ github.event.inputs.target_ret_date || '' }}
         run: python main.py
+
+      - name: SQLite adatbázis mentése Cache-be (hibás futás esetén is megőrizve a kvótát)
+        if: always() && steps.restore-db.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: data/flights.db
+          key: flights-db-${{ github.run_id }}
+
+      - name: SQLite biztonsági mentés (30 napos Artifact backup 7 napos cache lejárat ellen)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flights-db-backup
+          path: data/flights.db
+          retention-days: 30
+          if-no-files-found: ignore

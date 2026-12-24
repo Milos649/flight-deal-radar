@@ -27,17 +27,35 @@ def evaluate_price_deal(flight_data: dict) -> dict:
     combined_prices = google_history + local_history
     median_price = int(statistics.median(combined_prices)) if combined_prices else current_price
 
-    typical_range = insights.get("typical_price_range", [median_price, median_price])
-    low_typical = typical_range[0] if typical_range else median_price
+    raw_typical_range = insights.get("typical_price_range") or []
+    has_typical_range = len(raw_typical_range) >= 1 and bool(raw_typical_range[0])
+    low_typical = raw_typical_range[0] if has_typical_range else None
+
+    # Ha nincs Google ártörténet/sáv, és lokálisan is legfeljebb az imént mentett 1 db mérés létezik,
+    # még nincs mihez viszonyítani -> ne adjunk téves BUY_NOW jelzést 0% kedvezményre.
+    has_historical_baseline = bool(google_history) or has_typical_range or len(local_history) >= 2
+    if not has_historical_baseline:
+        recommendation = "WAIT" if days_left > 45 else "PASS"
+        return {
+            "is_deal": False,
+            "recommendation": recommendation,
+            "median_price": median_price,
+            "discount_pct": 0.0,
+            "reason": f"Még nincs elég historikus áradat az összehasonlításhoz (jelenlegi ár: {current_price} Ft)."
+        }
 
     discount_pct = round(((median_price - current_price) / median_price) * 100, 1) if median_price > 0 else 0.0
 
-    # Csak akkor BUY_NOW, ha valóban nem drágább a mediánnál (vagy legalább 20% / 5% kedvezmény van)
-    if discount_pct >= 20.0 or (current_price <= low_typical * 0.90 and discount_pct >= 0.0):
+    # Csak akkor használjuk a low_typical küszöböt, ha a Google valóban adott typical_price_range adatot,
+    # és az ár nem drágább a kombinált mediánnál.
+    is_deep_typical_low = has_typical_range and current_price <= low_typical * 0.90 and discount_pct >= 0.0
+    is_typical_low = has_typical_range and current_price <= low_typical and discount_pct >= 0.0
+
+    if discount_pct >= 20.0 or is_deep_typical_low:
         recommendation = "BUY_NOW"
         is_deal = True
         reason = f"Kiváló ár! {discount_pct}%-kal a historikus medián ({median_price} Ft) alatt van."
-    elif discount_pct >= 5.0 or (current_price <= low_typical and discount_pct >= 0.0):
+    elif discount_pct >= 5.0 or is_typical_low:
         recommendation = "BUY_NOW"
         is_deal = True
         reason = f"Jó vétel! Az ár a szokásos minimum sávban mozog (-{discount_pct}% a mediánhoz képest)."

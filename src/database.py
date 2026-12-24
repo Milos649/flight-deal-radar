@@ -67,12 +67,36 @@ def init_db():
         CREATE TABLE IF NOT EXISTS destination_evaluations (
             destination TEXT NOT NULL,
             travel_month INTEGER NOT NULL,
+            airline TEXT NOT NULL DEFAULT '',
             ai_score REAL NOT NULL,
             ai_summary TEXT NOT NULL,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (destination, travel_month)
+            PRIMARY KEY (destination, travel_month, airline)
         )
         """)
+
+        # Automatikus migráció régebbi flights.db adatbázisokhoz, ahol az airline oszlop még hiányzott
+        cursor.execute("PRAGMA table_info(destination_evaluations)")
+        eval_cols = {row[1] for row in cursor.fetchall()}
+        if eval_cols and "airline" not in eval_cols:
+            cursor.execute("ALTER TABLE destination_evaluations RENAME TO destination_evaluations_legacy")
+            cursor.execute("""
+            CREATE TABLE destination_evaluations (
+                destination TEXT NOT NULL,
+                travel_month INTEGER NOT NULL,
+                airline TEXT NOT NULL DEFAULT '',
+                ai_score REAL NOT NULL,
+                ai_summary TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (destination, travel_month, airline)
+            )
+            """)
+            cursor.execute("""
+            INSERT OR IGNORE INTO destination_evaluations (destination, travel_month, airline, ai_score, ai_summary, updated_at)
+            SELECT destination, travel_month, '', ai_score, ai_summary, updated_at
+            FROM destination_evaluations_legacy
+            """)
+            cursor.execute("DROP TABLE destination_evaluations_legacy")
 
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS sent_alerts (

@@ -192,16 +192,22 @@ def resolve_target_regions(region_mode: str) -> list[str]:
         return [selected]
     return [r.strip().upper() for r in mode.split(",") if r.strip()]
 
+def is_year_month_in_explore_window(year: int, month: int, now: datetime | None = None) -> bool:
+    """Ellenőrzi, hogy egy konkrét (év, hónap) pár beleesik-e a Google Travel Explore 0..6 hónapos ablakába."""
+    now = now or datetime.now()
+    months_ahead = (year - now.year) * 12 + (month - now.month)
+    return 0 <= months_ahead <= 6
+
 def is_month_in_explore_window(month: int, now: datetime | None = None) -> bool:
-    """Ellenőrzi, hogy a kért hónap beleesik-e a Google Travel Explore 6 hónapos ablakába."""
+    """Ellenőrzi, hogy a kért hónap (1..12, vagy 0=bármikor) beleesik-e a Google Travel Explore 6 hónapos ablakába."""
     if month == 0:
         return True
     now = now or datetime.now()
     year = now.year if month >= now.month else now.year + 1
-    months_ahead = (year - now.year) * 12 + (month - now.month)
-    return 0 <= months_ahead <= 6
+    return is_year_month_in_explore_window(year, month, now=now)
 
 def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "", now: datetime | None = None) -> list[int]:
+    now = now or datetime.now()
     raw = (period_str or "ANY").strip().upper()
     months: list[int] = []
 
@@ -217,21 +223,36 @@ def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "
             elif t.isdigit() and 0 <= int(t) <= 12:
                 months.append(int(t))
 
-    if (not months or months == [0]) and date_from and date_to:
-        if is_valid_date(date_from) and is_valid_date(date_to) and date_from <= date_to:
-            start_dt = datetime.strptime(date_from, "%Y-%m-%d")
-            end_dt = datetime.strptime(date_to, "%Y-%m-%d")
-            derived = []
-            cursor = start_dt.replace(day=1)
-            while cursor <= end_dt:
-                if cursor.month not in derived:
-                    derived.append(cursor.month)
-                next_month = cursor.month + 1
-                cursor = cursor.replace(year=cursor.year + (1 if next_month > 12 else 0), month=1 if next_month > 12 else next_month)
-            if derived:
-                months = derived
-        else:
+    has_date_range = bool(date_from and date_to)
+    if has_date_range:
+        if not (is_valid_date(date_from) and is_valid_date(date_to) and date_from <= date_to):
             print(f"⚠️ [FIGYELEM] Érvénytelen DATE_FROM/DATE_TO intervallum: {date_from} - {date_to}")
+            return []
+
+        start_dt = datetime.strptime(date_from, "%Y-%m-%d")
+        end_dt = datetime.strptime(date_to, "%Y-%m-%d")
+        in_window_months: list[int] = []
+        cursor = start_dt.replace(day=1)
+        while cursor <= end_dt:
+            if is_year_month_in_explore_window(cursor.year, cursor.month, now=now):
+                if cursor.month not in in_window_months:
+                    in_window_months.append(cursor.month)
+            else:
+                print(
+                    f"⏭️ [6 HÓNAPOS KORLÁT] A(z) {cursor.year}-{cursor.month:02d} kívül esik "
+                    f"a Google Explore 6 hónapos ablakán (kredit megspórolva)."
+                )
+            next_month = cursor.month + 1
+            cursor = cursor.replace(
+                year=cursor.year + (1 if next_month > 12 else 0),
+                month=1 if next_month > 12 else next_month,
+            )
+
+        if not months or months == [0]:
+            return in_window_months
+
+        explicit_unique = [m for m in dict.fromkeys(months) if m != 0]
+        return [m for m in explicit_unique if m in in_window_months]
 
     if not months:
         return [0]
@@ -273,6 +294,7 @@ def process_verified_flights(
         ret_date = flight_data.get("return_date", "")
 
         analysis = evaluate_price_deal(flight_data)
+        flight_data["median_price"] = analysis["median_price"]
         print(f"\n📊 [ELEMZÉS - {flight_data['city_name']}] Javaslat: {analysis['recommendation']} | {analysis['reason']}")
 
         within_budget = flight_data["price"] <= SEARCH_CONFIG["max_budget_huf"]
@@ -290,7 +312,16 @@ def process_verified_flights(
             if not ai_review.get("is_fallback", False):
                 ranked_results.append((flight_data, analysis, ai_review))
 
-            passes_ai = allow_ai_fallback or (
+            env_allow_fallback = (os.getenv("ALLOW_AI_FALLBACK_ALERTS") or "").strip().lower() in ("1", "true", "yes")
+            effective_allow_fallback = allow_ai_fallback or env_allow_fallback
+
+            if ai_review.get("is_fallback", False) and not effective_allow_fallback:
+                print(
+                    f"⚠️ [AI HIBA / RIASZTÁS BLOKKOLVA] {flight_data['city_name']} jó vétel ({flight_data['price']} Ft), "
+                    f"de minden AI modell sikertelen volt (állítsd be az ALLOW_AI_FALLBACK_ALERTS=true változót a kiküldéshez)."
+                )
+
+            passes_ai = effective_allow_fallback or (
                 not ai_review.get("is_fallback", False) and (is_targeted or ai_review["score"] >= MIN_AI_SCORE)
             )
 

@@ -112,7 +112,7 @@ def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_target
     gf_link = (
         f"https://www.google.com/travel/flights?q=Flights%20to%20{flight['destination']}"
         f"%20from%20{flight['origin']}%20on%20{flight['departure_date']}"
-        + (f"%20through%20{flight['return_date']}" if flight.get("return_date") else "")
+        + (f"%20through%20{flight['return_date']}" if flight.get("return_date") else "%20one%20way")
     )
 
     if ai_review.get("is_fallback", False):
@@ -143,15 +143,18 @@ def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_target
         f"🔗 <a href='{gf_link}'>Megnyitás Google Flights-on</a>"
     )
 
+    photo_msg_id = None
     chart_path = flight.get("chart_path", "")
     if chart_path and os.path.exists(chart_path):
         photo_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
         try:
             with open(chart_path, "rb") as photo:
                 photo_resp = requests.post(photo_url, files={"photo": photo}, data={"chat_id": TELEGRAM_CHAT_ID}, timeout=15)
-                if photo_resp.status_code != 200:
+                if photo_resp.status_code == 200:
+                    photo_msg_id = (photo_resp.json().get("result") or {}).get("message_id")
+                else:
                     print(f"[TELEGRAM KÉP HIBA] {photo_resp.status_code}: {photo_resp.text}")
-        except requests.RequestException as e:
+        except (requests.RequestException, ValueError) as e:
             print(f"[TELEGRAM KÉP HÁLÓZATI HIBA] {e}")
 
     text_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -161,6 +164,9 @@ def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_target
         "parse_mode": "HTML",
         "disable_web_page_preview": True
     }
+    if photo_msg_id is not None:
+        payload["reply_to_message_id"] = photo_msg_id
+        payload["allow_sending_without_reply"] = True
     try:
         response = requests.post(text_url, json=payload, timeout=15)
         if response.status_code == 200:
