@@ -11,9 +11,10 @@
     "min_change_huf": 2000,
     "min_change_pct": 5.0,
     "notify_on_price_change": true,
-    "flex_mode": "extend",
+    "flex_mode": "both",
     "flex_days_before": 1,
     "flex_days_after": 1,
+    "max_flex_combinations": 8,
     "flex_check_every_n_days": 7,
     "flex_min_saving_huf": 5000,
     "active": true

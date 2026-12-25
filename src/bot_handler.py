@@ -108,7 +108,7 @@ def build_help_message() -> str:
         "• <code>/watchlist</code> – Figyelt utak és utolsó ismert áruk\n"
         "• <code>/add OTP 2027-07-07 2027-07-12 45000 Beach Please</code> – Új oda-vissza út\n"
         "• <code>/add LTN 2027-05-15 - 15000 London egyirányú</code> – Új egyirányú út\n"
-        "• <code>/flex 1 1 1 extend</code> – ±1 napos rugalmas keresés a #1 tételre (<code>extend</code> / <code>shift</code> / <code>both</code>)\n"
+        "• <code>/flex 1 1 1 both</code> – ±1 napos rugalmas keresés a #1 tételre (<code>both</code> / <code>extend</code> / <code>shift</code>)\n"
         "• <code>/toggle 1</code> – #1 tétel szüneteltetése / aktiválása\n"
         "• <code>/remove 1</code> – #1 tétel törlése\n\n"
         "🔎 <b>Élő lekérdezés &amp; FinOps:</b>\n"
@@ -174,7 +174,7 @@ def handle_watchlist_command(watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> s
 
         fb = int(item.get("flex_days_before", item.get("flex_days", 0)) or 0)
         fa = int(item.get("flex_days_after", item.get("flex_days", 0)) or 0)
-        flex_tag = f" | 🗓 -{fb}/+{fa} nap ({html.escape(str(item.get('flex_mode', 'extend')))})" if (fb or fa) else ""
+        flex_tag = f" | 🗓 ±{fb}/{fa} nap ({html.escape(str(item.get('flex_mode', 'both')))})" if (fb or fa) else ""
 
         lines.append(
             f"<b>#{idx}</b> {status_icon} <b>{name}</b>\n"
@@ -298,17 +298,17 @@ def handle_remove_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHL
 
 
 def handle_flex_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> str:
-    """/flex <SORSZÁM> <ELŐTTE_NAP> <UTÁNA_NAP> [extend|shift|both]"""
+    """/flex <SORSZÁM> <INDULÁS_NAP> <VISSZA_NAP> [both|extend|shift]"""
     if len(args) < 3 or not args[0].lstrip("#").isdigit() or not args[1].isdigit() or not args[2].isdigit():
         return (
-            "⚠️ <b>Használat:</b> <code>/flex &lt;sorszám&gt; &lt;előtte_nap&gt; &lt;utána_nap&gt; [extend|shift|both]</code>\n"
-            "Példa: <code>/flex 1 1 1 extend</code> (kikapcsolás: <code>/flex 1 0 0</code>)"
+            "⚠️ <b>Használat:</b> <code>/flex &lt;sorszám&gt; &lt;indulás_±nap&gt; &lt;vissza_±nap&gt; [both|extend|shift]</code>\n"
+            "Példa: <code>/flex 1 1 1 both</code> (kikapcsolás: <code>/flex 1 0 0</code>)"
         )
 
     idx = int(args[0].lstrip("#"))
     before = int(args[1])
     after = int(args[2])
-    mode = (args[3].strip().lower() if len(args) >= 4 else "extend")
+    mode = (args[3].strip().lower() if len(args) >= 4 else "both")
     if mode not in ("extend", "shift", "both"):
         return "⚠️ A mód csak <code>extend</code>, <code>shift</code> vagy <code>both</code> lehet."
     if before > 3 or after > 3:

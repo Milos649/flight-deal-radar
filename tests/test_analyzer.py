@@ -633,7 +633,7 @@ class TestFlightRadarPipeline(unittest.TestCase):
             self.assertTrue(ok)
             sent_html = mock_post.call_args.kwargs["json"]["text"]
             self.assertIn("OKOS DÁTUMCSÚSZTATÁS TALÁLAT", sent_html)
-            self.assertIn("-9 000 Ft nettó megtakarítás", sent_html)
+            self.assertIn("-9 000 Ft összmegtakarítás", sent_html)
             self.assertIn("2027-07-06", sent_html)
 
     def test_bot_offset_persistence_in_sqlite(self):
@@ -812,6 +812,107 @@ class TestFlightRadarPipeline(unittest.TestCase):
                 # Az idegen (999999) /remove 1 parancsa NEM törölhette a watchlist tételt!
                 self.assertEqual(len(json.loads(wl_file.read_text(encoding="utf-8"))), 1)
                 self.assertEqual(mock_send.call_count, 1)
+
+    def test_generate_flex_date_pairs_both_mode_includes_later_arrival_and_earlier_return(self):
+        """A 'both' alapértelmezett mód mind a 8 db ±1 napos kombinációt előállítja (későbbi indulás, korábbi hazaút is)."""
+        pairs = flex_optimizer.generate_flex_date_pairs(
+            "2027-07-07", "2027-07-12", flex_days_before=1, flex_days_after=1, today_str="2027-01-01"
+        )
+        coords = {(d, r) for d, r, _ in pairs}
+        self.assertEqual(len(pairs), 8)
+        # 1 nappal későbbi lemenetel és 1 nappal korábbi hazajövetel is benne van
+        self.assertIn(("2027-07-08", "2027-07-12"), coords)
+        self.assertIn(("2027-07-07", "2027-07-11"), coords)
+        self.assertIn(("2027-07-08", "2027-07-11"), coords)
+        self.assertIn(("2027-07-06", "2027-07-12"), coords)
+
+    @patch("fx_rates.get_eur_huf_rate", return_value=(400.0, True))
+    @patch("flex_optimizer.fetch_flight_price")
+    def test_evaluate_flex_shorter_trip_cheaper_flight_and_vacation(self, mock_fetch, _mock_fx):
+        """
+        Ha 1 nappal később megyünk le (07-08 -> 07-12, 4 éj) és a repjegy is olcsóbb (45k vs 65k = -20k),
+        akkor a teljes nyaralás -20k (jegy) + -22k (-1 éj) = -42 000 Ft-tal olcsóbb, és ez nyer!
+        """
+        def fake_fetch(origin, destination, departure_date, return_date=None):
+            price = 45000 if (departure_date, return_date) == ("2027-07-08", "2027-07-12") else 64000
+            return {
+                "origin": origin,
+                "destination": destination,
+                "departure_date": departure_date,
+                "return_date": return_date,
+                "price": price,
+                "airline": "Wizz Air",
+                "duration_str": "1ó 35p",
+            }
+
+        mock_fetch.side_effect = fake_fetch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "flex_short.db"):
+                database.init_db()
+                item = {
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "target_price_huf": 45000,
+                    "flex_mode": "both",
+                    "flex_days_before": 1,
+                    "flex_days_after": 1,
+                    "flex_min_saving_huf": 5000,
+                }
+                base_flight = {
+                    "origin": "BUD",
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "price": 65000,
+                }
+                summary = flex_optimizer.evaluate_flex_alternatives(item, base_flight, origin="BUD")
+                self.assertIsNotNone(summary)
+                self.assertTrue(summary["is_recommended"])
+                best = summary["best_alternative"]
+                self.assertEqual((best["departure_date"], best["return_date"]), ("2027-07-08", "2027-07-12"))
+                self.assertEqual(best["extra_nights"], -1)
+                self.assertEqual(best["flight_saving_huf"], 20000)
+                self.assertEqual(best["net_total_saving_huf"], 42000)
+
+    @patch("fx_rates.get_eur_huf_rate", return_value=(400.0, True))
+    @patch("flex_optimizer.fetch_flight_price")
+    def test_evaluate_flex_shorter_trip_not_falsely_recommended_when_flight_not_cheaper(self, mock_fetch, _mock_fx):
+        """Ha a rövidebb út repjegye NEM olcsóbb (pl. 66k vs 65k), nem riaszthat tévesen csak a kevesebb éjszaka miatt."""
+        mock_fetch.side_effect = lambda origin, destination, departure_date, return_date=None: {
+            "origin": origin,
+            "destination": destination,
+            "departure_date": departure_date,
+            "return_date": return_date,
+            "price": 66000,
+            "airline": "Wizz Air",
+            "duration_str": "1ó 35p",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "flex_nofalse.db"):
+                database.init_db()
+                item = {
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "target_price_huf": 45000,
+                    "flex_mode": "both",
+                    "flex_days_before": 1,
+                    "flex_days_after": 1,
+                    "flex_min_saving_huf": 5000,
+                }
+                base_flight = {
+                    "origin": "BUD",
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "price": 65000,
+                }
+                summary = flex_optimizer.evaluate_flex_alternatives(item, base_flight, origin="BUD")
+                self.assertIsNotNone(summary)
+                self.assertFalse(summary["is_recommended"])
+                self.assertFalse(summary["should_trigger_flex_alert"])
 
 if __name__ == "__main__":
     unittest.main()

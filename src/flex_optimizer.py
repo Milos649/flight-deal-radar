@@ -12,13 +12,13 @@ from ingestion import fetch_flight_price
 DEFAULT_FLEX_CHECK_EVERY_N_DAYS = 7
 DEFAULT_FLEX_MIN_SAVING_HUF = 5000
 DEFAULT_FLEX_QUOTA_BUFFER = 15
-DEFAULT_MAX_FLEX_COMBINATIONS = 4
+DEFAULT_MAX_FLEX_COMBINATIONS = 8
 
 
 def generate_flex_date_pairs(
     departure_date: str,
     return_date: str = "",
-    flex_mode: str = "extend",
+    flex_mode: str = "both",
     flex_days: int = 0,
     flex_days_before: int | None = None,
     flex_days_after: int | None = None,
@@ -29,20 +29,21 @@ def generate_flex_date_pairs(
     Előállítja a vizsgálandó alternatív (alt_dep, alt_ret, leírás) dátumpárokat az alap dátum nélkül.
 
     Támogatott módok (flex_mode):
-    - 'extend' (alapértelmezett fesztiválokhoz): nem rövidíti meg az eseményt, csak korábbi
-      érkezést (-before..0) és/vagy későbbi hazautat (0..+after) vizsgál.
+    - 'both' (alapértelmezett): korábbi ÉS későbbi indulást, valamint korábbi ÉS későbbi
+      hazautat is vizsgál (rövidebb, eltolt és hosszabb "nyaralás" opciók egyaránt).
+    - 'extend': nem rövidíti meg az eseményt, csak korábbi érkezést (-before..0) és/vagy későbbi hazautat (0..+after) vizsgál.
     - 'shift': az út hosszát megtartva tolja el az egész utat ±napokkal.
-    - 'both': mindkét irányban enged eltérést az indulási és visszaúti napon is.
     """
     days_before = flex_days if flex_days_before is None else max(0, int(flex_days_before))
     days_after = flex_days if flex_days_after is None else max(0, int(flex_days_after))
     if days_before <= 0 and days_after <= 0:
         return []
 
-    mode = (flex_mode or "extend").strip().lower()
+    mode = (flex_mode or "both").strip().lower()
     today_cutoff = today_str or datetime.now().strftime("%Y-%m-%d")
     dep_dt = datetime.strptime(departure_date, "%Y-%m-%d")
     ret_dt = datetime.strptime(return_date, "%Y-%m-%d") if return_date else None
+    min_nights = 1 if (ret_dt is not None and ret_dt > dep_dt) else 0
 
     raw_offsets: list[tuple[int, int]] = []
 
@@ -58,7 +59,15 @@ def generate_flex_date_pairs(
                 raw_offsets.append((-s, -s))
             if s <= days_after:
                 raw_offsets.append((s, s))
-    elif mode == "both":
+    elif mode == "extend":
+        # 'extend': dep csak korábbra (-days_before..0), ret csak későbbre (0..+days_after)
+        for d_off in range(0, -days_before - 1, -1):
+            for r_off in range(0, days_after + 1):
+                if d_off == 0 and r_off == 0:
+                    continue
+                raw_offsets.append((d_off, r_off))
+    else:
+        # 'both': korábbi/későbbi indulás (-span_dep..+span_dep) ÉS korábbi/későbbi hazaút (-span_ret..+span_ret)
         span_dep = max(days_before, flex_days)
         span_ret = max(days_after, flex_days)
         for d_off in range(-span_dep, span_dep + 1):
@@ -66,16 +75,9 @@ def generate_flex_date_pairs(
                 if d_off == 0 and r_off == 0:
                     continue
                 raw_offsets.append((d_off, r_off))
-    else:
-        # 'extend': dep csak korábbra (-days_before..0), ret csak későbbre (0..+days_after)
-        for d_off in range(0, -days_before - 1, -1):
-            for r_off in range(0, days_after + 1):
-                if d_off == 0 and r_off == 0:
-                    continue
-                raw_offsets.append((d_off, r_off))
 
-    # Rendezés a legkisebb összesített dátumeltérés szerint (azonosság esetén a korábbi indulás élvez elsőbbséget)
-    raw_offsets.sort(key=lambda pair: (abs(pair[0]) + abs(pair[1]), abs(pair[1]), abs(pair[0])))
+    # Rendezés a legkisebb összesített dátumeltérés szerint (azonosság esetén a kisebb visszaúti eltérés előbb)
+    raw_offsets.sort(key=lambda pair: (abs(pair[0]) + abs(pair[1]), abs(pair[1]), abs(pair[0]), pair[0], pair[1]))
 
     results: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -88,7 +90,7 @@ def generate_flex_date_pairs(
 
         if ret_dt is not None:
             alt_ret_dt = ret_dt + timedelta(days=r_off)
-            if alt_ret_dt < alt_dep_dt:
+            if (alt_ret_dt - alt_dep_dt).days < min_nights:
                 continue
             alt_ret_str = alt_ret_dt.strftime("%Y-%m-%d")
         else:
@@ -145,7 +147,7 @@ def evaluate_flex_alternatives(
     pairs = generate_flex_date_pairs(
         departure_date=item["departure_date"],
         return_date=item.get("return_date", ""),
-        flex_mode=item.get("flex_mode", "extend"),
+        flex_mode=item.get("flex_mode", "both"),
         flex_days=flex_days,
         flex_days_before=int(flex_before) if flex_before is not None else None,
         flex_days_after=int(flex_after) if flex_after is not None else None,
@@ -226,6 +228,10 @@ def evaluate_flex_alternatives(
             if (alt_cost["nights"] is not None and base_cost["nights"] is not None)
             else 0
         )
+        # Hosszabb/azonos útnál a plusz éjszakák költségével csökkentett nettó megtakarítás dönt;
+        # rövidebb útnál (pl. 1 nappal későbbi indulás / korábbi hazaút) a repjegyen is valódi
+        # megtakarításnak kell lennie, miközben a net_total_saving_huf a teljes nyaralás spórolását mutatja.
+        deal_score_huf = net_total_saving_huf if extra_nights >= 0 else flight_saving_huf
 
         alternatives.append({
             "departure_date": alt_dep,
@@ -240,6 +246,7 @@ def evaluate_flex_alternatives(
             "total_cost_huf": alt_cost["total_cost_huf"],
             "flight_saving_huf": flight_saving_huf,
             "net_total_saving_huf": net_total_saving_huf,
+            "deal_score_huf": deal_score_huf,
             "hits_target_price": alt_flight["price"] <= target_price,
             "is_cached": is_cached,
             "cached_days_ago": cached_days_ago,
@@ -248,15 +255,15 @@ def evaluate_flex_alternatives(
     if not alternatives:
         return None
 
-    # Legjobb alternatíva kiválasztása a teljes utazási költség (azonosság esetén repjegyár) alapján
-    alternatives.sort(key=lambda a: (a["total_cost_huf"], a["price"]))
+    # Legjobb alternatíva kiválasztása a valódi megtakarítási érték (azonosság esetén teljes út, majd jegyár) alapján
+    alternatives.sort(key=lambda a: (-a["deal_score_huf"], a["total_cost_huf"], a["price"]))
     best = alternatives[0]
 
-    beats_total_threshold = best["net_total_saving_huf"] >= min_saving_huf
+    beats_total_threshold = best["deal_score_huf"] >= min_saving_huf
     unlocks_target_price = (
         best["hits_target_price"]
         and base_flight["price"] > target_price
-        and best["net_total_saving_huf"] >= 0
+        and best["deal_score_huf"] > 0
     )
 
     # Önálló flex riasztást csak frissen lekérdezett (nem cache-elt) nyerő alternatíva indíthat

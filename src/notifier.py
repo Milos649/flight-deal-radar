@@ -30,24 +30,43 @@ def _build_flex_section(flight: dict) -> str:
 
     net_sav = best.get("net_total_saving_huf", 0)
     flight_sav = best.get("flight_saving_huf", 0)
+    deal_score = best.get("deal_score_huf", net_sav)
     extra_nights = best.get("extra_nights", 0)
     nights_val = best.get("nights")
     nights_tag = f"{nights_val} éj + repjegy" if nights_val is not None else "repjegy"
 
-    if net_sav > 0:
+    runner_ups = [
+        a for a in (flex_comp.get("alternatives") or [])[1:]
+        if a.get("deal_score_huf", a.get("net_total_saving_huf", 0)) > 0
+    ][:2]
+    runner_up_lines = ""
+    for alt in runner_ups:
+        r_dates = html.escape(f"{alt['departure_date']} ➡️ {alt.get('return_date') or 'Egyirányú'}")
+        r_price = f"{alt['price']:,}".replace(",", " ")
+        r_tot = f"{alt['total_cost_huf']:,}".replace(",", " ")
+        r_n = f"{alt['nights']} éj, " if alt.get("nights") is not None else ""
+        runner_up_lines += f"• Másik jó opció: <b>{r_dates}</b> – jegy: <b>{r_price} Ft</b> ({r_n}teljes: ~{r_tot} Ft)\n"
+
+    if deal_score > 0 and net_sav > 0:
         fmt_net_sav = f"{net_sav:,}".replace(",", " ")
         flight_note = (
             f"-{f'{flight_sav:,}'.replace(',', ' ')} Ft a jegyen"
             if flight_sav >= 0
             else f"+{f'{abs(flight_sav):,}'.replace(',', ' ')} Ft a jegyen"
         )
-        extra_note = f", +{extra_nights} éj kinti költséggel együtt is" if extra_nights > 0 else ""
+        if extra_nights > 0:
+            extra_note = f", +{extra_nights} éj kinti költséggel együtt is"
+        elif extra_nights < 0:
+            extra_note = f", {extra_nights} éjjel rövidebb nyaralással"
+        else:
+            extra_note = ", azonos éjszakaszámmal"
         return (
             f"💡 <b>Rugalmas Dátum Optimalizáló ({offset_label}):</b>\n"
             f"• Jobb dátum: <b>{alt_date_label}</b>{cache_note}\n"
             f"• Repjegy: <b>{fmt_alt_price} Ft</b> <i>({flight_note})</i>\n"
             f"• Teljes út ({nights_tag}): <b>~{fmt_alt_total} Ft</b> "
-            f"(<b>-{fmt_net_sav} Ft nettó megtakarítás{extra_note}!</b>)\n"
+            f"(<b>-{fmt_net_sav} Ft összmegtakarítás{extra_note}!</b>)\n"
+            f"{runner_up_lines}"
             f"• 🔗 <a href='{alt_gf_link}'>Alternatív dátum megnyitása Google Flights-on</a>\n\n"
         )
 
