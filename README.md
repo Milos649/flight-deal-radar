@@ -19,7 +19,9 @@ Kétfázisú, adatvezérelt repülőjegy-kutató és döntéstámogató ETL pipe
 4. **Strukturált AI Értékelő + Élő Hír Radar (`news_radar.py`, `ai_evaluator.py`):**
    - Elmúlt 14 napi Google News RSS szalagcímek (sztrájkok, viharok) + Pydantic (`DestinationReview`) validált Gemini kimenet 24 órás SQLite Cache TTL-lel és biztonságos `score=0.0` fallbackkel.
 5. **CI/CD Automatizálás & Állapotmegőrzés (`.github/workflows/radar.yml`):**
-   - Napi ütemezett futás (08:00 CET) + interaktív, 10 paraméteres `workflow_dispatch` vezérlőpult, minden futás előtt automatikus mockolt unit tesztekkel (`28 tests`), hibatűrő `actions/cache/save@v4` SQLite adatbázis-átörökítéssel és 30 napos artifact biztonsági mentéssel.
+   - Napi ütemezett futás (08:00 CET) + interaktív, 10 paraméteres `workflow_dispatch` vezérlőpult, minden futás előtt automatikus mockolt unit tesztekkel (`35 tests`), hibatűrő `actions/cache/save@v4` SQLite adatbázis-átörökítéssel és 30 napos artifact biztonsági mentéssel.
+6. **Kétirányú Interaktív Telegram Bot (`telegram_bot.py`, `src/bot_handler.py`):**
+   - Telefonról, kódszerkesztés nélkül kezelhető figyelőlista (`/watchlist`, `/add`, `/flex`, `/toggle`, `/remove`), havi FinOps kvóta-lekérdezés (`/quota`) és azonnali élő járategyenleg + AI + grafikon lekérdezés (`/check`), szigorú `TELEGRAM_CHAT_ID` jogosultság-szűréssel.
 
 ---
 
@@ -84,4 +86,8 @@ MONTHLY_API_LIMIT=95
 ```bash
 python -m unittest discover -s tests -v
 python main.py
+
+# Interaktív kétirányú Telegram Bot indítása (folyamatos vagy egyszeri mód):
+python telegram_bot.py
+python telegram_bot.py --once
 ```

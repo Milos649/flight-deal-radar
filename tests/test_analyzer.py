@@ -13,6 +13,7 @@ sys.path.append(str(ROOT_DIR))
 sys.path.append(str(ROOT_DIR / "src"))
 
 import ai_evaluator
+import bot_handler
 import database
 import flex_optimizer
 import ingestion
@@ -634,6 +635,183 @@ class TestFlightRadarPipeline(unittest.TestCase):
             self.assertIn("OKOS DÁTUMCSÚSZTATÁS TALÁLAT", sent_html)
             self.assertIn("-9 000 Ft nettó megtakarítás", sent_html)
             self.assertIn("2027-07-06", sent_html)
+
+    def test_bot_offset_persistence_in_sqlite(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "bot_offset.db"):
+                database.init_db()
+                self.assertEqual(database.get_bot_offset(), 0)
+                database.set_bot_offset(105)
+                self.assertEqual(database.get_bot_offset(), 105)
+                database.set_bot_offset(106)
+                self.assertEqual(database.get_bot_offset(), 106)
+
+    @patch("bot_handler.get_eur_huf_rate", return_value=(402.5, True))
+    def test_bot_help_and_quota_commands(self, _mock_fx):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = Path(tmpdir) / "watchlist.json"
+            wl_file.write_text(json.dumps([
+                {"name": "Teszt", "destination": "OTP", "departure_date": "2099-07-07", "active": True}
+            ]), encoding="utf-8")
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "bot_quota.db"):
+                database.init_db()
+                database.log_api_call("google_flights")
+                help_txt = bot_handler.dispatch_command("/help", watchlist_path=wl_file)
+                self.assertIn("/watchlist", help_txt)
+                self.assertIn("/check", help_txt)
+
+                quota_txt = bot_handler.dispatch_command("/quota@MyRadarBot", watchlist_path=wl_file)
+                self.assertIn("1 /", quota_txt)
+                self.assertIn("1 aktív", quota_txt)
+                self.assertIn("402.5 Ft/EUR", quota_txt)
+
+    def test_bot_add_roundtrip_and_oneway_validation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = Path(tmpdir) / "watchlist.json"
+            wl_file.write_text("[]", encoding="utf-8")
+
+            # Hibás IATA kód
+            err1 = bot_handler.dispatch_command("/add INVALID 2099-07-07 2099-07-12 45000", watchlist_path=wl_file)
+            self.assertIn("Érvénytelen reptér IATA", err1)
+
+            # Visszaút korábbi az indulásnál
+            err2 = bot_handler.dispatch_command("/add OTP 2099-07-12 2099-07-07 45000", watchlist_path=wl_file)
+            self.assertIn("nem lehet korábbi", err2)
+
+            # Oda-vissza út sikeres felvétele
+            ok1 = bot_handler.dispatch_command("/add OTP 2099-07-07 2099-07-12 45000 Beach Please", watchlist_path=wl_file)
+            self.assertIn("Hozzáadva a figyelőlistához (#1)", ok1)
+
+            # Egyirányú út sikeres felvétele '-' jellel
+            ok2 = bot_handler.dispatch_command("/add LTN 2099-05-15 - 15000 London Egyirányú", watchlist_path=wl_file)
+            self.assertIn("Hozzáadva a figyelőlistához (#2)", ok2)
+
+            saved = json.loads(wl_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved), 2)
+            self.assertEqual(saved[0]["destination"], "OTP")
+            self.assertEqual(saved[0]["target_price_huf"], 45000)
+            self.assertEqual(saved[1]["destination"], "LTN")
+            self.assertEqual(saved[1]["return_date"], "")
+
+    def test_bot_watchlist_flex_toggle_and_remove_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = Path(tmpdir) / "watchlist.json"
+            wl_file.write_text(json.dumps([{
+                "name": "Milánó Hétvége",
+                "origin": "BUD",
+                "destination": "BGY",
+                "departure_date": "2099-04-10",
+                "return_date": "2099-04-12",
+                "target_price_huf": 25000,
+                "active": True,
+            }]), encoding="utf-8")
+
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "bot_wl.db"):
+                database.init_db()
+                with database.get_db() as conn:
+                    conn.execute("""
+                        INSERT INTO price_history
+                        (origin, destination, departure_date, return_date, airline, price_huf, days_before_departure, scraped_date)
+                        VALUES ('BUD', 'BGY', '2099-04-10', '2099-04-12', 'Ryanair', 21900, 100, DATE('now'))
+                    """)
+
+                wl_txt = bot_handler.dispatch_command("/watchlist", watchlist_path=wl_file)
+                self.assertIn("Milánó Hétvége", wl_txt)
+                self.assertIn("21 900 Ft", wl_txt)
+
+                flex_txt = bot_handler.dispatch_command("/flex 1 1 2 shift", watchlist_path=wl_file)
+                self.assertIn("-1 / +2 nap", flex_txt)
+
+                toggle_txt = bot_handler.dispatch_command("/toggle 1", watchlist_path=wl_file)
+                self.assertIn("SZÜNETELTETVE", toggle_txt)
+                self.assertFalse(json.loads(wl_file.read_text(encoding="utf-8"))[0]["active"])
+
+                rm_txt = bot_handler.dispatch_command("/remove 1", watchlist_path=wl_file)
+                self.assertIn("Törölve", rm_txt)
+                self.assertEqual(json.loads(wl_file.read_text(encoding="utf-8")), [])
+
+    @patch("bot_handler.send_telegram_alert", return_value=True)
+    @patch("bot_handler.generate_price_chart", return_value="")
+    @patch("bot_handler.evaluate_destination", return_value={"score": 8.0, "is_fallback": False})
+    @patch("bot_handler.fetch_flight_price")
+    @patch("bot_handler.send_bot_text", return_value=True)
+    def test_bot_check_by_watchlist_index_and_direct_route(self, _mock_txt, mock_fetch, _mock_ai, _mock_chart, mock_alert):
+        mock_fetch.return_value = {
+            "origin": "BUD",
+            "destination": "BGY",
+            "departure_date": "2099-03-15",
+            "return_date": "2099-03-17",
+            "price": 19500,
+            "airline": "Ryanair",
+            "duration_str": "1ó 35p",
+            "days_left": 90,
+            "price_insights": {},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = Path(tmpdir) / "watchlist.json"
+            wl_file.write_text(json.dumps([{
+                "name": "Milánó Teszt",
+                "origin": "BUD",
+                "destination": "BGY",
+                "city_name": "Milánó",
+                "departure_date": "2099-03-15",
+                "return_date": "2099-03-17",
+                "target_price_huf": 25000,
+                "active": True,
+            }]), encoding="utf-8")
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "bot_chk.db"):
+                database.init_db()
+                res1 = bot_handler.dispatch_command("/check 1", chat_id="111", token="tok", watchlist_path=wl_file)
+                self.assertIsNone(res1)
+                self.assertEqual(mock_alert.call_count, 1)
+
+                res2 = bot_handler.dispatch_command("/check BGY 2099-03-15 2099-03-17 Milánó", chat_id="111", token="tok", watchlist_path=wl_file)
+                self.assertIsNone(res2)
+                self.assertEqual(mock_alert.call_count, 2)
+
+    def test_bot_check_blocked_by_finops_quota_guard(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = Path(tmpdir) / "watchlist.json"
+            wl_file.write_text("[]", encoding="utf-8")
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "bot_qblock.db"), \
+                 patch.dict(os.environ, {"MONTHLY_API_LIMIT": "1"}, clear=False):
+                database.init_db()
+                database.log_api_call("google_flights")
+                res = bot_handler.dispatch_command("/check BGY 2099-03-15", watchlist_path=wl_file)
+                self.assertIn("FinOps Kvóta Vészfék", res)
+
+    @patch("bot_handler.send_bot_text", return_value=True)
+    @patch("bot_handler.requests.get")
+    def test_bot_process_pending_updates_rejects_unauthorized_chat_id(self, mock_get, mock_send):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "ok": True,
+            "result": [
+                {"update_id": 500, "message": {"chat": {"id": 999999}, "text": "/remove 1"}},
+                {"update_id": 501, "message": {"chat": {"id": 12345}, "text": "/help"}},
+            ],
+        }
+        mock_get.return_value = mock_resp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = Path(tmpdir) / "watchlist.json"
+            wl_file.write_text(json.dumps([
+                {"name": "Védett Út", "destination": "OTP", "departure_date": "2099-07-07", "active": True}
+            ]), encoding="utf-8")
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "bot_sec.db"):
+                database.init_db()
+                count = bot_handler.process_pending_updates(
+                    poll_timeout=0,
+                    token="tok",
+                    allowed_chat_id="12345",
+                    watchlist_path=wl_file,
+                )
+                self.assertEqual(count, 1)
+                self.assertEqual(database.get_bot_offset(), 502)
+                # Az idegen (999999) /remove 1 parancsa NEM törölhette a watchlist tételt!
+                self.assertEqual(len(json.loads(wl_file.read_text(encoding="utf-8"))), 1)
+                self.assertEqual(mock_send.call_count, 1)
 
 if __name__ == "__main__":
     unittest.main()

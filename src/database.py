@@ -118,6 +118,31 @@ def init_db():
         )
         """)
 
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS bot_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+def get_bot_offset() -> int:
+    """Visszaadja az utoljára feldolgozott Telegram update_id + 1 offsetet."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM bot_state WHERE key = 'telegram_offset'")
+        row = cursor.fetchone()
+        return int(row[0]) if row and str(row[0]).isdigit() else 0
+
+def set_bot_offset(offset: int):
+    """Elmenti a következő Telegram getUpdates offsetet az ismételt feldolgozás elkerülésére."""
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO bot_state (key, value, updated_at)
+            VALUES ('telegram_offset', ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+        """, (str(int(offset)),))
+
 def log_api_call(engine: str):
     """Naplózza a sikeres SerpApi hívást a havi kvóta-nyilvántartásba."""
     with get_db() as conn:

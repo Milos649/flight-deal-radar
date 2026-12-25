@@ -91,6 +91,8 @@ def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_target
             header = f"📈 <b>DRÁGULÁS (FIGYELŐLISTA): {escaped_wl}</b>"
         elif evt == "FLEX_DEAL":
             header = f"💡 <b>OKOS DÁTUMCSÚSZTATÁS TALÁLAT: {escaped_wl}</b>"
+        elif evt == "MANUAL_CHECK":
+            header = f"🔎 <b>ÉLŐ KÉZI ELLENŐRZÉS: {escaped_wl}</b>"
         elif evt == "INITIAL":
             header = f"📌 <b>FIGYELŐLISTA AKTÍV (ELSŐ MÉRÉS): {escaped_wl}</b>"
         else:
