@@ -159,6 +159,32 @@ def days_since_last_check(origin: str, destination: str, dep_date: str, ret_date
         row = cursor.fetchone()
         return row[0] if row and row[0] is not None else None
 
+def get_latest_cached_flight(origin: str, destination: str, dep_date: str, ret_date: str = "") -> dict | None:
+    """Visszaadja az adott útvonal legutóbbi lokálisan mentett árát és légitársaságát (0 API kredit)."""
+    ret_key = ret_date or ""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT price_huf, airline,
+                   CAST(ROUND(JULIANDAY(DATE('now')) - JULIANDAY(scraped_date)) AS INTEGER) AS days_ago
+            FROM price_history
+            WHERE origin = ? AND destination = ? AND departure_date = ? AND return_date = ?
+            ORDER BY scraped_date DESC, id DESC
+            LIMIT 1
+        """, (origin, destination, dep_date, ret_key))
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return {
+            "origin": origin,
+            "destination": destination,
+            "departure_date": dep_date,
+            "return_date": ret_key,
+            "price": int(row[0]),
+            "airline": row[1] or "Ismeretlen",
+            "days_ago": int(row[2]) if row[2] is not None else 0,
+        }
+
 def get_last_alerted_price(origin: str, destination: str, dep_date: str, ret_date: str = "") -> int | None:
     """Visszaadja az adott útvonalra utoljára Telegramon kiküldött árat."""
     ret_key = ret_date or ""

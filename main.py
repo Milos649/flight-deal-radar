@@ -19,6 +19,7 @@ from database import (
     evaluate_watchlist_alert,
 )
 from explorer import discover_cheapest_destinations, deep_check_top_candidates
+from flex_optimizer import evaluate_flex_alternatives
 from ingestion import fetch_flight_price
 from analyzer import evaluate_price_deal
 from ai_evaluator import evaluate_destination
@@ -151,16 +152,44 @@ def run_watchlist_checks(ranked_results: list):
         )
         exact_flight["watchlist_alert"] = wl_decision
 
-        if wl_decision["should_notify"]:
-            evt = wl_decision["event_type"]
-            prev = wl_decision["previous_price"]
-            diff = wl_decision["diff_huf"]
-            pct = wl_decision["diff_pct"]
-            if prev is not None and diff is not None:
-                sign = "+" if diff > 0 else ""
-                print(f"  🔔 [{label}] RIASZTÁS ({evt}): {prev} Ft -> {exact_flight['price']} Ft ({sign}{diff} Ft / {sign}{pct}%)")
+        flex_summary = evaluate_flex_alternatives(item=item, base_flight=exact_flight, origin=origin)
+        if flex_summary:
+            exact_flight["flex_comparison"] = flex_summary
+            best_alt = flex_summary["best_alternative"]
+            net_sav = best_alt["net_total_saving_huf"]
+            sav_sign = "-" if net_sav > 0 else "+"
+            print(
+                f"  🗓️ [{label}] Legjobb ±napos opció: {best_alt['departure_date']} -> {best_alt['return_date'] or 'Egyirányú'} "
+                f"| Repjegy: {best_alt['price']} Ft | Teljes út: ~{best_alt['total_cost_huf']} Ft "
+                f"({sav_sign}{abs(net_sav)} Ft az alaphoz képest)"
+            )
+
+        trigger_by_flex_only = (not wl_decision["should_notify"]) and bool(
+            flex_summary and flex_summary.get("should_trigger_flex_alert")
+        )
+
+        if wl_decision["should_notify"] or trigger_by_flex_only:
+            if trigger_by_flex_only:
+                best_alt = flex_summary["best_alternative"]
+                wl_decision = dict(wl_decision)
+                wl_decision["event_type"] = "FLEX_DEAL"
+                exact_flight["watchlist_alert"] = wl_decision
+                exact_flight["record_base_alert"] = False
+                print(
+                    f"  💡 [{label}] FLEX RIASZTÁS: {best_alt['departure_date']} -> {best_alt['return_date']} "
+                    f"({best_alt['price']} Ft, nettó -{best_alt['net_total_saving_huf']} Ft teljes út megtakarítás!)"
+                )
             else:
-                print(f"  🔔 [{label}] RIASZTÁS ({evt}): {exact_flight['price']} Ft (célár: {target_price} Ft)")
+                evt = wl_decision["event_type"]
+                prev = wl_decision["previous_price"]
+                diff = wl_decision["diff_huf"]
+                pct = wl_decision["diff_pct"]
+                if prev is not None and diff is not None:
+                    sign = "+" if diff > 0 else ""
+                    print(f"  🔔 [{label}] RIASZTÁS ({evt}): {prev} Ft -> {exact_flight['price']} Ft ({sign}{diff} Ft / {sign}{pct}%)")
+                else:
+                    print(f"  🔔 [{label}] RIASZTÁS ({evt}): {exact_flight['price']} Ft (célár: {target_price} Ft)")
+
             process_verified_flights(
                 [exact_flight],
                 ranked_results,
@@ -334,7 +363,18 @@ def process_verified_flights(
                     flight_data["chart_path"] = chart_path
 
                     if send_telegram_alert(flight_data, analysis, ai_review, is_targeted=is_targeted):
-                        record_alert_sent(flight_data["origin"], dest, dep_date, ret_date, flight_data["price"])
+                        if flight_data.get("record_base_alert", True):
+                            record_alert_sent(flight_data["origin"], dest, dep_date, ret_date, flight_data["price"])
+                        flex_comp = flight_data.get("flex_comparison") or {}
+                        if flex_comp.get("should_trigger_flex_alert") and flex_comp.get("best_alternative"):
+                            best_alt = flex_comp["best_alternative"]
+                            record_alert_sent(
+                                flight_data["origin"],
+                                dest,
+                                best_alt["departure_date"],
+                                best_alt.get("return_date", ""),
+                                best_alt["price"],
+                            )
                 else:
                     print(f"🔕 [SPAM SZŰRŐ] Erről az árról ({flight_data['price']} Ft) már küldtünk értesítést.")
         elif analysis["is_deal"]:

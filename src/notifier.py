@@ -8,6 +8,66 @@ load_dotenv()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
+def _build_flex_section(flight: dict) -> str:
+    flex_comp = flight.get("flex_comparison") or {}
+    best = flex_comp.get("best_alternative")
+    if not best:
+        return ""
+
+    alt_dep = html.escape(str(best["departure_date"]))
+    alt_ret_raw = best.get("return_date") or ""
+    alt_date_label = html.escape(f"{best['departure_date']} ➡️ {alt_ret_raw or 'Egyirányú'}")
+    offset_label = html.escape(str(best.get("offset_label", "Rugalmas dátum")))
+    fmt_alt_price = f"{best['price']:,}".replace(",", " ")
+    fmt_alt_total = f"{best['total_cost_huf']:,}".replace(",", " ")
+    cache_note = f" <i>({best['cached_days_ago']} napja mérve)</i>" if best.get("is_cached") else ""
+
+    alt_gf_link = (
+        f"https://www.google.com/travel/flights?q=Flights%20to%20{flight['destination']}"
+        f"%20from%20{flight['origin']}%20on%20{alt_dep}"
+        + (f"%20through%20{html.escape(alt_ret_raw)}" if alt_ret_raw else "%20one%20way")
+    )
+
+    net_sav = best.get("net_total_saving_huf", 0)
+    flight_sav = best.get("flight_saving_huf", 0)
+    extra_nights = best.get("extra_nights", 0)
+    nights_val = best.get("nights")
+    nights_tag = f"{nights_val} éj + repjegy" if nights_val is not None else "repjegy"
+
+    if net_sav > 0:
+        fmt_net_sav = f"{net_sav:,}".replace(",", " ")
+        flight_note = (
+            f"-{f'{flight_sav:,}'.replace(',', ' ')} Ft a jegyen"
+            if flight_sav >= 0
+            else f"+{f'{abs(flight_sav):,}'.replace(',', ' ')} Ft a jegyen"
+        )
+        extra_note = f", +{extra_nights} éj kinti költséggel együtt is" if extra_nights > 0 else ""
+        return (
+            f"💡 <b>Rugalmas Dátum Optimalizáló ({offset_label}):</b>\n"
+            f"• Jobb dátum: <b>{alt_date_label}</b>{cache_note}\n"
+            f"• Repjegy: <b>{fmt_alt_price} Ft</b> <i>({flight_note})</i>\n"
+            f"• Teljes út ({nights_tag}): <b>~{fmt_alt_total} Ft</b> "
+            f"(<b>-{fmt_net_sav} Ft nettó megtakarítás{extra_note}!</b>)\n"
+            f"• 🔗 <a href='{alt_gf_link}'>Alternatív dátum megnyitása Google Flights-on</a>\n\n"
+        )
+
+    if flight_sav > 0:
+        fmt_flight_sav = f"{flight_sav:,}".replace(",", " ")
+        fmt_extra_gap = f"{abs(net_sav):,}".replace(",", " ")
+        return (
+            f"🗓 <b>Rugalmas Dátum Összehasonlítás ({offset_label}):</b>\n"
+            f"• Alternatív dátum: <b>{alt_date_label}</b>{cache_note}\n"
+            f"• Repjegy: <b>{fmt_alt_price} Ft</b> (<b>-{fmt_flight_sav} Ft olcsóbb jegy</b>, "
+            f"de +{extra_nights} éj kinti költséggel a teljes út ~{fmt_alt_total} Ft, +{fmt_extra_gap} Ft)\n"
+            f"• 🔗 <a href='{alt_gf_link}'>Alternatív dátum megnyitása Google Flights-on</a>\n\n"
+        )
+
+    return (
+        f"🗓 <b>Rugalmas dátumok (±nap):</b> Jelenleg az alap dátum a legkedvezőbb "
+        f"<i>(legközelebbi alternatíva: {alt_date_label} – jegy: {fmt_alt_price} Ft, teljes: ~{fmt_alt_total} Ft)</i>.\n\n"
+    )
+
+
 def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_targeted: bool = False) -> bool:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("[HIBA] Hiányzó Telegram konfiguráció a .env fájlból!")
@@ -29,6 +89,8 @@ def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_target
             header = f"📉 <b>ÁRESÉS (FIGYELŐLISTA): {escaped_wl}</b>"
         elif evt == "PRICE_RISE":
             header = f"📈 <b>DRÁGULÁS (FIGYELŐLISTA): {escaped_wl}</b>"
+        elif evt == "FLEX_DEAL":
+            header = f"💡 <b>OKOS DÁTUMCSÚSZTATÁS TALÁLAT: {escaped_wl}</b>"
         elif evt == "INITIAL":
             header = f"📌 <b>FIGYELŐLISTA AKTÍV (ELSŐ MÉRÉS): {escaped_wl}</b>"
         else:
@@ -130,6 +192,8 @@ def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_target
             f"💬 <i>\"{summary_hu}\"</i>\n\n"
         )
 
+    flex_section = _build_flex_section(flight)
+
     message = (
         f"{header}\n\n"
         f"✈️ <b>Úti cél:</b> {flight['origin']} ➡️ <b>{city_label}</b> ({airline_str})\n"
@@ -139,6 +203,7 @@ def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_target
         f"{price_change_line}"
         f"{budget_line}"
         f"📊 <b>Árelemzés:</b> <code>{analysis['recommendation']}</code> – {reason_text}\n\n"
+        f"{flex_section}"
         f"{ai_section}"
         f"🔗 <a href='{gf_link}'>Megnyitás Google Flights-on</a>"
     )

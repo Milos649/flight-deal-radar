@@ -9,16 +9,17 @@ Kétfázisú, adatvezérelt repülőjegy-kutató és döntéstámogató ETL pipe
 1. **Kétlépcsős API Optimalizáció & FinOps Kvóta-őr (`explorer.py`, `database.py`):**
    - Az 1. fázis 1etlen `google_travel_explore` hívással (Google Knowledge Graph ID alapján) lehúzza egy teljes ország legolcsóbb közvetlen járatait, majd `IATA` kód szerint deduplikálja őket.
    - Az `AUTO_ROTATE` mód napi ciklusban forgatja a régiókat (`ITALY`, `GREECE`, `SPAIN`), a beépített SQLite **`api_usage` FinOps vészfék** pedig valós időben számolja a havi SerpApi fogyasztást és megállítja a hívásokat a havi keret (`MONTHLY_API_LIMIT=95`) elérésekor.
-2. **Egynapos (Reggel oda – Este vissza), Egyéni Hosszúságú és Fesztivál/Árváltozás Figyelő Mód (`ingestion.py`, `watchlist.json`):**
+2. **Egynapos (Reggel oda – Este vissza), Egyéni Hosszúságú és Rugalmas Fesztivál/Árváltozás Figyelő Mód (`ingestion.py`, `flex_optimizer.py`, `watchlist.json`):**
    - `CUSTOM_STAY_DAYS=0` esetén automatikusan aktív a reggeli indulási (`04:00–12:00`) és esti visszaút (`17:00–24:00`) idősáv-szűrő.
-   - A `watchlist.json` segítségével konkrét események (pl. nyári fesztiválok) napi automatikus követése, árváltozás-riasztása (`min_change_huf`, `min_change_pct`) és céláras figyelése is megoldott anélkül, hogy kódot kellene módosítani. `SEARCH_REGION=WATCHLIST_ONLY` esetén kizárólag a figyelőlista fut.
+   - A `watchlist.json` segítségével konkrét események (pl. nyári fesztiválok) napi automatikus követése, árváltozás-riasztása (`min_change_huf`, `min_change_pct`) és céláras figyelése is megoldott anélkül, hogy kódot kellene módosítani.
+   - **Rugalmas Dátumablak Optimalizáló (`flex_mode`: `extend` / `shift` / `both`):** Konfigurálható időközönként (`flex_check_every_n_days`, FinOps kvótatartalék-védelemmel és 0 kredites lokális cache-visszaolvasással) ellenőrzi a ±1–2 napos ki- és hazautazási alternatívákat, majd a plusz szálláséjszakák EUR/HUF költségét is beleszámolva kiszámítja a **valós nettó megtakarítást**. `SEARCH_REGION=WATCHLIST_ONLY` esetén kizárólag a figyelőlista fut.
 3. **Cold-Start Hibrid Árelemző & Élő Teljes Költségkalkulátor (`analyzer.py`, `fx_rates.py`):**
    - Összefésüli a Google Flights 60 napos ártörténetét (`price_insights`) a lokális SQLite idősorral (`price_history`), így az 1. naptól megbízható mediánt számol.
    - Ingyenes ECB/Frankfurter árfolyam-API segítségével a repjegyhez hozzáadja a Numbeo-alapú kinti napi költségindexet a pontos éjszakák számára vetítve, megadva a **teljes becsült utazási büdzsét forintban**.
 4. **Strukturált AI Értékelő + Élő Hír Radar (`news_radar.py`, `ai_evaluator.py`):**
    - Elmúlt 14 napi Google News RSS szalagcímek (sztrájkok, viharok) + Pydantic (`DestinationReview`) validált Gemini kimenet 24 órás SQLite Cache TTL-lel és biztonságos `score=0.0` fallbackkel.
 5. **CI/CD Automatizálás & Állapotmegőrzés (`.github/workflows/radar.yml`):**
-   - Napi ütemezett futás (08:00 CET) + interaktív, 10 paraméteres `workflow_dispatch` vezérlőpult, minden futás előtt automatikus mockolt unit tesztekkel (`23 tests`), hibatűrő `actions/cache/save@v4` SQLite adatbázis-átörökítéssel és 30 napos artifact biztonsági mentéssel.
+   - Napi ütemezett futás (08:00 CET) + interaktív, 10 paraméteres `workflow_dispatch` vezérlőpult, minden futás előtt automatikus mockolt unit tesztekkel (`28 tests`), hibatűrő `actions/cache/save@v4` SQLite adatbázis-átörökítéssel és 30 napos artifact biztonsági mentéssel.
 
 ---
 

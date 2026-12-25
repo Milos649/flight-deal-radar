@@ -14,6 +14,7 @@ sys.path.append(str(ROOT_DIR / "src"))
 
 import ai_evaluator
 import database
+import flex_optimizer
 import ingestion
 import notifier
 import visualizer
@@ -428,6 +429,211 @@ class TestFlightRadarPipeline(unittest.TestCase):
                 sent_payload = mock_post.call_args_list[1].kwargs["json"]
                 self.assertEqual(sent_payload["reply_to_message_id"], 777)
                 self.assertIn("%20one%20way", sent_payload["text"])
+
+    def test_generate_flex_date_pairs_extend_shift_and_cutoff(self):
+        # Fesztivál 'extend' mód: soha nem vág bele a 07-07 .. 07-12 eseménybe
+        extend_pairs = flex_optimizer.generate_flex_date_pairs(
+            "2027-07-07", "2027-07-12", flex_mode="extend", flex_days_before=1, flex_days_after=1, today_str="2027-01-01"
+        )
+        coords = [(d, r) for d, r, _ in extend_pairs]
+        self.assertEqual(
+            coords,
+            [("2027-07-06", "2027-07-12"), ("2027-07-07", "2027-07-13"), ("2027-07-06", "2027-07-13")],
+        )
+
+        # 'shift' mód: azonos éjszakaszámmal (5 éj) tolja el az utat ±1 nappal
+        shift_pairs = flex_optimizer.generate_flex_date_pairs(
+            "2027-07-07", "2027-07-12", flex_mode="shift", flex_days=1, today_str="2027-01-01"
+        )
+        self.assertEqual(
+            [(d, r) for d, r, _ in shift_pairs],
+            [("2027-07-06", "2027-07-11"), ("2027-07-08", "2027-07-13")],
+        )
+
+        # Múltbeli dátumok kiszűrése (ha holnap indulna, a -1 nap ma van -> ok, a -2 nap tegnap -> kiszűrve)
+        cutoff_pairs = flex_optimizer.generate_flex_date_pairs(
+            "2027-07-07", "2027-07-12", flex_mode="extend", flex_days_before=2, flex_days_after=0, today_str="2027-07-06"
+        )
+        self.assertEqual([(d, r) for d, r, _ in cutoff_pairs], [("2027-07-06", "2027-07-12")])
+
+    @patch("fx_rates.get_eur_huf_rate", return_value=(400.0, True))
+    @patch("flex_optimizer.fetch_flight_price")
+    def test_evaluate_flex_alternatives_net_total_saving_with_extra_night(self, mock_fetch, _mock_fx):
+        """
+        Alap út (5 éj @ 55 EUR * 400 = 110k + 65k jegy = 175k Ft).
+        1 nappal korábbi kiutazás (6 éj = 132k + 34k jegy = 166k Ft) -> +1 éjjel együtt is 9 000 Ft nettó megtakarítás!
+        """
+        def fake_fetch(origin, destination, departure_date, return_date=None):
+            prices = {
+                ("2027-07-06", "2027-07-12"): 34000,
+                ("2027-07-07", "2027-07-13"): 62000,
+                ("2027-07-06", "2027-07-13"): 58000,
+            }
+            p = prices[(departure_date, return_date)]
+            return {
+                "origin": origin,
+                "destination": destination,
+                "departure_date": departure_date,
+                "return_date": return_date,
+                "price": p,
+                "airline": "Wizz Air",
+                "duration_str": "1ó 35p",
+            }
+
+        mock_fetch.side_effect = fake_fetch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "flex_test.db"):
+                database.init_db()
+                item = {
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "target_price_huf": 45000,
+                    "flex_mode": "extend",
+                    "flex_days_before": 1,
+                    "flex_days_after": 1,
+                    "flex_check_every_n_days": 7,
+                    "flex_min_saving_huf": 5000,
+                }
+                base_flight = {
+                    "origin": "BUD",
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "price": 65000,
+                }
+                summary = flex_optimizer.evaluate_flex_alternatives(item, base_flight, origin="BUD")
+                self.assertIsNotNone(summary)
+                self.assertTrue(summary["is_recommended"])
+                self.assertTrue(summary["should_trigger_flex_alert"])
+                best = summary["best_alternative"]
+                self.assertEqual(best["departure_date"], "2027-07-06")
+                self.assertEqual(best["return_date"], "2027-07-12")
+                self.assertEqual(best["extra_nights"], 1)
+                self.assertEqual(best["flight_saving_huf"], 31000)
+                self.assertEqual(best["net_total_saving_huf"], 9000)
+
+    @patch("fx_rates.get_eur_huf_rate", return_value=(400.0, True))
+    @patch("flex_optimizer.fetch_flight_price")
+    def test_evaluate_flex_alternatives_uses_zero_credit_cache_between_weekly_checks(self, mock_fetch, _mock_fx):
+        """Ha 2 napja már mértük az alternatív dátumot (gyakoriság: 7 nap), 0 API hívással lokális cache-ből dolgozik."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "flex_cache.db"):
+                database.init_db()
+                with database.get_db() as conn:
+                    conn.execute("""
+                        INSERT INTO price_history
+                        (origin, destination, departure_date, return_date, airline, price_huf, days_before_departure, scraped_date)
+                        VALUES ('BUD', 'OTP', '2027-07-06', '2027-07-12', 'Wizz Air', 35000, 190, DATE('now', '-2 days'))
+                    """)
+
+                item = {
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "target_price_huf": 45000,
+                    "flex_mode": "extend",
+                    "flex_days_before": 1,
+                    "flex_days_after": 0,
+                    "flex_check_every_n_days": 7,
+                    "flex_min_saving_huf": 5000,
+                }
+                base_flight = {
+                    "origin": "BUD",
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "price": 65000,
+                }
+                summary = flex_optimizer.evaluate_flex_alternatives(item, base_flight, origin="BUD")
+                mock_fetch.assert_not_called()
+                self.assertIsNotNone(summary)
+                self.assertTrue(summary["best_alternative"]["is_cached"])
+                self.assertEqual(summary["best_alternative"]["cached_days_ago"], 2)
+                self.assertFalse(summary["should_trigger_flex_alert"])
+
+    @patch("flex_optimizer.fetch_flight_price")
+    def test_evaluate_flex_alternatives_respects_finops_quota_buffer(self, mock_fetch):
+        """Ha a fennmaradó havi kvóta a tartalékhatár alatt van, nem indít élő flex API hívást."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "flex_quota.db"), \
+                 patch.dict(os.environ, {"MONTHLY_API_LIMIT": "20"}, clear=False):
+                database.init_db()
+                for _ in range(10):
+                    database.log_api_call("google_flights")
+                # Maradt 10 kredit, de a tartalék 15 -> élő flex hívás tiltva!
+                item = {
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "flex_days_before": 1,
+                    "flex_days_after": 0,
+                    "flex_min_quota_buffer": 15,
+                }
+                base_flight = {
+                    "origin": "BUD",
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "price": 60000,
+                }
+                summary = flex_optimizer.evaluate_flex_alternatives(item, base_flight, origin="BUD")
+                mock_fetch.assert_not_called()
+                self.assertIsNone(summary)
+
+    @patch("notifier.requests.post")
+    def test_notifier_renders_flex_deal_section(self, mock_post):
+        text_resp = MagicMock()
+        text_resp.status_code = 200
+        mock_post.return_value = text_resp
+
+        with patch.object(notifier, "TELEGRAM_TOKEN", "test_token"), \
+             patch.object(notifier, "TELEGRAM_CHAT_ID", "12345"), \
+             patch("notifier.calculate_total_trip_cost", return_value={
+                 "nights": 5, "is_same_day": False, "daily_eur": 55,
+                 "eur_huf_rate": 400.0, "is_live_fx": True,
+                 "stay_cost_eur": 275, "stay_cost_huf": 110000, "total_cost_huf": 175000,
+             }):
+            ok = notifier.send_telegram_alert(
+                flight={
+                    "origin": "BUD",
+                    "destination": "OTP",
+                    "city_name": "Bukarest",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "price": 65000,
+                    "airline": "Wizz Air",
+                    "duration_str": "1ó 35p",
+                    "days_left": 190,
+                    "watchlist_name": "Beach, Please! 2027",
+                    "watchlist_alert": {"event_type": "FLEX_DEAL", "target_price_huf": 45000},
+                    "flex_comparison": {
+                        "is_recommended": True,
+                        "best_alternative": {
+                            "departure_date": "2027-07-06",
+                            "return_date": "2027-07-12",
+                            "offset_label": "1 nappal korábbi indulás",
+                            "price": 34000,
+                            "nights": 6,
+                            "extra_nights": 1,
+                            "total_cost_huf": 166000,
+                            "flight_saving_huf": 31000,
+                            "net_total_saving_huf": 9000,
+                            "is_cached": False,
+                            "cached_days_ago": 0,
+                        },
+                    },
+                },
+                analysis={"median_price": 65000, "discount_pct": 0.0, "recommendation": "WAIT", "reason": "Teszt"},
+                ai_review={"score": 8.5, "is_fallback": False, "weather_vibe": "Napos", "news_alert": "OK", "pros": ["Fesztivál"], "cons": ["Meleg"], "summary_hu": "Szuper."},
+                is_targeted=True,
+            )
+            self.assertTrue(ok)
+            sent_html = mock_post.call_args.kwargs["json"]["text"]
+            self.assertIn("OKOS DÁTUMCSÚSZTATÁS TALÁLAT", sent_html)
+            self.assertIn("-9 000 Ft nettó megtakarítás", sent_html)
+            self.assertIn("2027-07-06", sent_html)
 
 if __name__ == "__main__":
     unittest.main()
