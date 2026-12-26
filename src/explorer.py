@@ -62,10 +62,10 @@ def discover_cheapest_destinations(
         if response.status_code != 200:
             print(f"[HIBA] Explore API hiba: {response.text}")
             return []
-        log_api_call("google_travel_explore")
         data = response.json()
-    except requests.RequestException as e:
-        print(f"[HIBA] Hálózati hiba az Explore API hívásakor: {e}")
+        log_api_call("google_travel_explore")
+    except (requests.RequestException, ValueError) as e:
+        print(f"[HIBA] Hálózati vagy JSON hiba az Explore API hívásakor: {e}")
         return []
 
     destinations = data.get("destinations", [])

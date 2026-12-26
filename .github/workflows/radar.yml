@@ -74,6 +74,10 @@ on:
         default: ''
         type: string
 
+concurrency:
+  group: flight-deal-radar
+  cancel-in-progress: false
+
 jobs:
   run-radar:
     runs-on: ubuntu-latest

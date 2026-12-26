@@ -15,6 +15,7 @@ sys.path.append(str(ROOT_DIR / "src"))
 import ai_evaluator
 import bot_handler
 import database
+import explorer
 import flex_optimizer
 import ingestion
 import notifier
@@ -22,7 +23,13 @@ import visualizer
 from analyzer import evaluate_price_deal
 from database import get_deterministic_daily_cost, DEFAULT_DAILY_COST_EUR
 from fx_rates import calculate_total_trip_cost
-from main import resolve_target_months, resolve_target_regions, filter_by_date_window, load_active_watchlist
+from main import (
+    filter_by_date_window,
+    load_active_watchlist,
+    process_verified_flights,
+    resolve_target_months,
+    resolve_target_regions,
+)
 
 class TestFlightRadarPipeline(unittest.TestCase):
 
@@ -913,6 +920,82 @@ class TestFlightRadarPipeline(unittest.TestCase):
                 self.assertIsNotNone(summary)
                 self.assertFalse(summary["is_recommended"])
                 self.assertFalse(summary["should_trigger_flex_alert"])
+
+    @patch("main.record_alert_sent")
+    @patch("main.send_telegram_alert", return_value=True)
+    @patch("main.generate_price_chart", return_value="")
+    @patch("main.should_send_alert", return_value=True)
+    @patch("main.evaluate_destination")
+    @patch("main.evaluate_price_deal")
+    def test_allow_ai_fallback_alerts_does_not_bypass_min_ai_score(
+        self, mock_deal, mock_ai, _mock_spam, _mock_chart, mock_send, _mock_rec
+    ):
+        mock_deal.return_value = {
+            "is_deal": True,
+            "recommendation": "BUY_NOW",
+            "median_price": 40000,
+            "discount_pct": 50.0,
+            "reason": "Teszt",
+        }
+        flight = {
+            "origin": "BUD",
+            "destination": "BCN",
+            "city_name": "Barcelona",
+            "departure_date": "2027-05-10",
+            "return_date": "2027-05-14",
+            "price": 20000,
+            "airline": "Wizz Air",
+        }
+
+        with patch.dict(os.environ, {"ALLOW_AI_FALLBACK_ALERTS": "true"}, clear=False):
+            # Valódi, de alacsony AI pontszám (pl. sztrájk) -> NEM mehet ki riasztás
+            mock_ai.return_value = {"score": 3.0, "is_fallback": False, "news_alert": "Sztrájk"}
+            ranked = []
+            process_verified_flights([dict(flight)], ranked, is_targeted=False)
+            self.assertEqual(mock_send.call_count, 0)
+            self.assertEqual(len(ranked), 1)
+
+            # Tényleges AI fallback -> ALLOW_AI_FALLBACK_ALERTS=true mellett kimehet
+            mock_ai.return_value = {"score": 0.0, "is_fallback": True, "news_alert": "AI hiba"}
+            process_verified_flights([dict(flight)], [], is_targeted=False)
+            self.assertEqual(mock_send.call_count, 1)
+
+            # Valódi, magas AI pontszám (>= 7.0) -> továbbra is rendben kimegy
+            mock_ai.return_value = {"score": 8.0, "is_fallback": False, "news_alert": "Minden rendben"}
+            process_verified_flights([dict(flight)], [], is_targeted=False)
+            self.assertEqual(mock_send.call_count, 2)
+
+    def test_resolve_target_months_invalid_period_returns_empty(self):
+        march_now = datetime(2027, 3, 10)
+        self.assertEqual(resolve_target_months("SUMMR", now=march_now), [])
+        self.assertEqual(resolve_target_months("13", now=march_now), [])
+        self.assertEqual(resolve_target_months("6,13", now=march_now), [])
+        self.assertEqual(resolve_target_months("JUNIUS,JULIS", now=march_now), [])
+        self.assertEqual(resolve_target_months(",,,", now=march_now), [])
+        self.assertEqual(resolve_target_months("", now=march_now), [0])
+        self.assertEqual(resolve_target_months("   ", now=march_now), [0])
+
+    @patch("ingestion.requests.get")
+    @patch("explorer.requests.get")
+    def test_invalid_json_on_http_200_does_not_crash_or_log_quota(self, mock_exp_get, mock_ing_get):
+        bad_resp = MagicMock()
+        bad_resp.status_code = 200
+        bad_resp.raise_for_status.return_value = None
+        bad_resp.json.side_effect = ValueError("Invalid JSON")
+        mock_exp_get.return_value = bad_resp
+        mock_ing_get.return_value = bad_resp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "bad_json.db"):
+                database.init_db()
+                self.assertEqual(explorer.discover_cheapest_destinations("BUD", "ITALY"), [])
+                self.assertIsNone(ingestion.fetch_flight_price("BUD", "BGY", "2027-05-10"))
+                self.assertEqual(ingestion._fetch_return_leg_schedule({"engine": "google_flights"}, "tok"), "")
+                self.assertEqual(database.get_monthly_api_usage(), 0)
+
+    def test_radar_workflow_has_concurrency_guard(self):
+        wf_text = (ROOT_DIR / ".github" / "workflows" / "radar.yml").read_text(encoding="utf-8")
+        self.assertIn("\nconcurrency:\n  group: flight-deal-radar\n  cancel-in-progress: false\n", wf_text)
 
 if __name__ == "__main__":
     unittest.main()

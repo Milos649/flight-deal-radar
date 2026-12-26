@@ -237,7 +237,7 @@ def is_month_in_explore_window(month: int, now: datetime | None = None) -> bool:
 
 def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "", now: datetime | None = None) -> list[int]:
     now = now or datetime.now()
-    raw = (period_str or "ANY").strip().upper()
+    raw = (period_str or "").strip().upper() or "ANY"
     months: list[int] = []
 
     if raw in PERIOD_ALIASES:
@@ -249,8 +249,15 @@ def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "
                 continue
             if t in PERIOD_ALIASES:
                 months.extend(PERIOD_ALIASES[t])
-            elif t.isdigit() and 0 <= int(t) <= 12:
+            elif t.isascii() and t.isdigit() and 0 <= int(t) <= 12:
                 months.append(int(t))
+            else:
+                months = []
+                break
+
+    if not months:
+        print(f"⚠️ [FIGYELEM] Érvénytelen SEARCH_PERIOD érték: {period_str}")
+        return []
 
     has_date_range = bool(date_from and date_to)
     if has_date_range:
@@ -282,9 +289,6 @@ def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "
 
         explicit_unique = [m for m in dict.fromkeys(months) if m != 0]
         return [m for m in explicit_unique if m in in_window_months]
-
-    if not months:
-        return [0]
 
     unique_months = list(dict.fromkeys(months))
     valid_months = []
@@ -350,8 +354,10 @@ def process_verified_flights(
                     f"de minden AI modell sikertelen volt (állítsd be az ALLOW_AI_FALLBACK_ALERTS=true változót a kiküldéshez)."
                 )
 
-            passes_ai = effective_allow_fallback or (
-                not ai_review.get("is_fallback", False) and (is_targeted or ai_review["score"] >= MIN_AI_SCORE)
+            passes_ai = (
+                effective_allow_fallback
+                if ai_review.get("is_fallback", False)
+                else (is_targeted or ai_review["score"] >= MIN_AI_SCORE)
             )
 
             if passes_ai:

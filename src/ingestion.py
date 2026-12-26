@@ -31,15 +31,15 @@ def _fetch_return_leg_schedule(base_params: dict, departure_token: str) -> str:
     try:
         resp = requests.get("https://serpapi.com/search.json", params=ret_params, timeout=15)
         resp.raise_for_status()
-        log_api_call("google_flights_return")
         ret_data = resp.json()
+        log_api_call("google_flights_return")
         ret_flights = ret_data.get("best_flights", []) + ret_data.get("other_flights", [])
         priced_ret = [f for f in ret_flights if f.get("price")]
         if not priced_ret:
             return ""
         cheapest_ret = min(priced_ret, key=lambda f: f["price"])
         return _format_leg_schedule(cheapest_ret.get("flights", []))
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
         return ""
 
 def fetch_flight_price(origin: str, destination: str, departure_date: str, return_date: str = None, max_stops: int = 1):
@@ -73,9 +73,9 @@ def fetch_flight_price(origin: str, destination: str, departure_date: str, retur
     try:
         response = requests.get(url, params=params, timeout=15)
         response.raise_for_status()
-        log_api_call("google_flights")
         data = response.json()
-    except requests.RequestException as e:
+        log_api_call("google_flights")
+    except (requests.RequestException, ValueError) as e:
         print(f"[INGESTION HIBA] Hálózati vagy API hiba ({origin}->{destination}): {e}")
         return None
 
