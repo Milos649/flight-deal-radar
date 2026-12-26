@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sqlite3
@@ -5,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -257,8 +259,8 @@ class TestFlightRadarPipeline(unittest.TestCase):
 
     @patch("analyzer.get_local_price_history")
     def test_no_false_buy_on_cold_start_without_insights(self, mock_local_history):
-        """Ha nincs Google price_insights és csak a most mentett 1 db mérés létezik, ne adjon téves BUY_NOW-t."""
-        mock_local_history.return_value = [52000]
+        """Ha nincs Google price_insights és korábbi napokról sincs lokális mérés, ne adjon téves BUY_NOW-t."""
+        mock_local_history.return_value = []
         flight_data = {
             "origin": "BUD",
             "destination": "OTP",
@@ -439,6 +441,7 @@ class TestFlightRadarPipeline(unittest.TestCase):
                 sent_payload = mock_post.call_args_list[1].kwargs["json"]
                 self.assertEqual(sent_payload["reply_to_message_id"], 777)
                 self.assertIn("%20one%20way", sent_payload["text"])
+                self.assertIn("Repjegy (egyirányú):", sent_payload["text"])
 
     def test_generate_flex_date_pairs_extend_shift_and_cutoff(self):
         # Fesztivál 'extend' mód: soha nem vág bele a 07-07 .. 07-12 eseménybe
@@ -641,6 +644,7 @@ class TestFlightRadarPipeline(unittest.TestCase):
             self.assertTrue(ok)
             sent_html = mock_post.call_args.kwargs["json"]["text"]
             self.assertIn("OKOS DÁTUMCSÚSZTATÁS TALÁLAT", sent_html)
+            self.assertIn("Repjegy (oda-vissza):", sent_html)
             self.assertIn("-9 000 Ft összmegtakarítás", sent_html)
             self.assertIn("2027-07-06", sent_html)
 
@@ -1434,6 +1438,102 @@ class TestFlightRadarPipeline(unittest.TestCase):
             {"destination": "BGY", "explore_price": 16000},
             {"destination": "OTP", "explore_price": 19000},
         ])
+
+    def test_day2_local_price_history_excludes_today_and_detects_deal(self):
+        today_utc = datetime.now(timezone.utc).date()
+        yesterday_str = (today_utc - timedelta(days=1)).isoformat()
+        today_str = today_utc.isoformat()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "day2.db"):
+                database.init_db()
+                flight_data = {
+                    "origin": "BUD",
+                    "destination": "OTP",
+                    "departure_date": "2027-07-07",
+                    "return_date": "2027-07-12",
+                    "price": 45500,
+                    "days_left": 120,
+                    "price_insights": {},
+                }
+
+                # 1. nap: csak a mai mérés van a DB-ben -> nincs korábbi bázis -> WAIT
+                ingestion.save_price("BUD", "OTP", "2027-07-07", "2027-07-12", "Wizz Air", 45500, 120)
+                day1 = evaluate_price_deal(flight_data)
+                self.assertFalse(day1["is_deal"])
+                self.assertEqual(day1["recommendation"], "WAIT")
+
+                # 2. nap: tegnapi 50 000 Ft mellé mentett mai 45 500 Ft (-9%) -> valódi BUY_NOW
+                with database.get_db() as conn:
+                    conn.execute("""
+                        INSERT INTO price_history
+                        (origin, destination, departure_date, return_date, airline, price_huf, days_before_departure, scraped_date)
+                        VALUES ('BUD', 'OTP', '2027-07-07', '2027-07-12', 'Wizz Air', 50000, 121, ?)
+                    """, (yesterday_str,))
+                    conn.execute("""
+                        UPDATE price_history SET scraped_date = ? WHERE price_huf = 45500
+                    """, (today_str,))
+
+                day2 = evaluate_price_deal(flight_data)
+                self.assertTrue(day2["is_deal"])
+                self.assertEqual(day2["recommendation"], "BUY_NOW")
+                self.assertEqual(day2["median_price"], 50000)
+                self.assertEqual(day2["discount_pct"], 9.0)
+
+    @patch("bot_handler.send_bot_text", return_value=True)
+    @patch("bot_handler.fetch_flight_price", return_value=None)
+    def test_watchlist_null_return_date_and_non_list_root(self, mock_fetch, _mock_txt):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            wl_null = tmp_path / "wl_null.json"
+            wl_null.write_text(json.dumps([{
+                "name": "London Null",
+                "origin": "BUD",
+                "destination": "LTN",
+                "departure_date": "2099-05-15",
+                "return_date": None,
+                "target_price_huf": 15000,
+                "active": True,
+            }]), encoding="utf-8")
+
+            with patch.object(database, "DB_PATH", tmp_path / "wl_null.db"):
+                database.init_db()
+                wl_txt = bot_handler.dispatch_command("/watchlist", watchlist_path=wl_null)
+                self.assertIn("(Egyirányú)", wl_txt)
+                self.assertNotIn("None", wl_txt)
+
+                bot_handler.dispatch_command("/check 1", chat_id="111", token="tok", watchlist_path=wl_null)
+                self.assertIsNone(mock_fetch.call_args.kwargs["return_date"])
+
+            wl_obj = tmp_path / "wl_obj.json"
+            wl_obj.write_text('{"destination": "OTP", "active": true}', encoding="utf-8")
+            self.assertEqual(load_active_watchlist(wl_obj), [])
+
+    @patch("bot_handler.requests.post")
+    @patch("ingestion.requests.get")
+    def test_network_error_logs_do_not_leak_secrets(self, mock_ing_get, mock_bot_post):
+        err_resp = ingestion.requests.Response()
+        err_resp.status_code = 500
+        err_resp.url = "https://serpapi.com/search.json?api_key=SUPER_SECRET_SERP_KEY"
+        mock_ing_get.return_value = err_resp
+
+        mock_bot_post.side_effect = bot_handler.requests.ConnectionError(
+            "Failed for https://api.telegram.org/bot12345:SUPER_SECRET_TG_TOKEN/sendMessage"
+        )
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(database, "DB_PATH", Path(tmpdir) / "sec_log.db"), \
+             redirect_stdout(buf):
+            database.init_db()
+            self.assertIsNone(ingestion.fetch_flight_price("BUD", "OTP", "2099-07-07"))
+            self.assertFalse(bot_handler.send_bot_text("Teszt", chat_id="1", token="12345:SUPER_SECRET_TG_TOKEN"))
+
+        logs = buf.getvalue()
+        self.assertIn("HTTPError (HTTP 500)", logs)
+        self.assertIn("ConnectionError", logs)
+        self.assertNotIn("SUPER_SECRET_SERP_KEY", logs)
+        self.assertNotIn("SUPER_SECRET_TG_TOKEN", logs)
 
 if __name__ == "__main__":
     unittest.main()

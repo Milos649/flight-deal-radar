@@ -1,14 +1,17 @@
 import statistics
+from datetime import datetime, timezone
 from database import get_db
 
 def get_local_price_history(origin: str, destination: str, departure_date: str, return_date: str = "") -> list[int]:
     ret_key = return_date or ""
+    today_utc = datetime.now(timezone.utc).date().isoformat()
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT price_huf FROM price_history
             WHERE origin = ? AND destination = ? AND departure_date = ? AND return_date = ?
-        """, (origin, destination, departure_date, ret_key))
+              AND scraped_date < ?
+        """, (origin, destination, departure_date, ret_key, today_utc))
         return [row[0] for row in cursor.fetchall()]
 
 def evaluate_price_deal(flight_data: dict) -> dict:
@@ -31,9 +34,9 @@ def evaluate_price_deal(flight_data: dict) -> dict:
     has_typical_range = len(raw_typical_range) >= 1 and bool(raw_typical_range[0])
     low_typical = raw_typical_range[0] if has_typical_range else None
 
-    # Ha nincs Google ártörténet/sáv, és lokálisan is legfeljebb az imént mentett 1 db mérés létezik,
+    # Ha nincs Google ártörténet/sáv és korábbi napokról sincs lokális mérés,
     # még nincs mihez viszonyítani -> ne adjunk téves BUY_NOW jelzést 0% kedvezményre.
-    has_historical_baseline = bool(google_history) or has_typical_range or len(local_history) >= 2
+    has_historical_baseline = bool(google_history) or has_typical_range or len(local_history) >= 1
     if not has_historical_baseline:
         recommendation = "WAIT" if days_left > 45 else "PASS"
         return {

@@ -78,7 +78,9 @@ def discover_cheapest_destinations(
         data = response.json()
         log_api_call("google_travel_explore")
     except (requests.RequestException, ValueError) as e:
-        print(f"[HIBA] Hálózati vagy JSON hiba az Explore API hívásakor: {e}")
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        detail = f"{type(e).__name__} (HTTP {status})" if status is not None else type(e).__name__
+        print(f"[HIBA] Hálózati vagy JSON hiba az Explore API hívásakor: {detail}")
         return []
 
     destinations = data.get("destinations", [])

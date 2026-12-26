@@ -222,12 +222,14 @@ def send_telegram_alert(
 
     flex_section = _build_flex_section(flight)
 
+    trip_type_label = "(oda-vissza)" if flight.get("return_date") else "(egyirányú)"
+
     message = (
         f"{header}\n\n"
         f"✈️ <b>Úti cél:</b> {flight['origin']} ➡️ <b>{city_label}</b> ({airline_str})\n"
         f"⏱ <b>Járat infó:</b> {duration_info}\n"
         f"📅 <b>Időszak:</b> {date_label} <i>({flight['days_left']} nap múlva)</i>\n"
-        f"💰 <b>Repjegy (oda-vissza):</b> <b>{formatted_price} Ft</b> <i>({discount_label} a {formatted_median} Ft mediánhoz képest)</i>\n"
+        f"💰 <b>Repjegy {trip_type_label}:</b> <b>{formatted_price} Ft</b> <i>({discount_label} a {formatted_median} Ft mediánhoz képest)</i>\n"
         f"{price_change_line}"
         f"{budget_line}"
         f"📊 <b>Árelemzés:</b> <code>{analysis['recommendation']}</code> – {reason_text}\n\n"
@@ -248,7 +250,9 @@ def send_telegram_alert(
                 else:
                     print(f"[TELEGRAM KÉP HIBA] {photo_resp.status_code}: {photo_resp.text}")
         except (requests.RequestException, ValueError) as e:
-            print(f"[TELEGRAM KÉP HÁLÓZATI HIBA] {e}")
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            detail = f"{type(e).__name__} (HTTP {status})" if status is not None else type(e).__name__
+            print(f"[TELEGRAM KÉP HÁLÓZATI HIBA] {detail}")
 
     text_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = {
@@ -268,5 +272,7 @@ def send_telegram_alert(
         print(f"[TELEGRAM HIBA] {response.status_code}: {response.text}")
         return False
     except requests.RequestException as e:
-        print(f"[TELEGRAM HÁLÓZATI HIBA] {e}")
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        detail = f"{type(e).__name__} (HTTP {status})" if status is not None else type(e).__name__
+        print(f"[TELEGRAM HÁLÓZATI HIBA] {detail}")
         return False

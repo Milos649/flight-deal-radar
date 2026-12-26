@@ -101,7 +101,9 @@ def send_bot_text(text: str, chat_id: str | None = None, token: str | None = Non
         resp = requests.post(url, json=payload, timeout=15)
         return resp.status_code == 200
     except requests.RequestException as e:
-        print(f"[BOT HÁLÓZATI HIBA] {e}")
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        detail = f"{type(e).__name__} (HTTP {status})" if status is not None else type(e).__name__
+        print(f"[BOT HÁLÓZATI HIBA] {detail}")
         return False
 
 
@@ -183,7 +185,8 @@ def handle_watchlist_command(watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> s
         origin = html.escape(str(item.get("origin", "BUD")).upper())
         dest = html.escape(str(item.get("destination", "?")).upper())
         dep = html.escape(str(item.get("departure_date", "")))
-        ret = html.escape(str(item.get("return_date", "")))
+        ret_raw = (item.get("return_date") or "").strip()
+        ret = html.escape(ret_raw)
         date_str = f"{dep} ➡️ {ret}" if ret else f"{dep} (Egyirányú)"
         name = html.escape(str(item.get("name") or item.get("city_name") or dest))
         target = int(item.get("target_price_huf", 0))
@@ -193,7 +196,7 @@ def handle_watchlist_command(watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> s
             item.get("origin", "BUD").upper(),
             item.get("destination", "").upper(),
             item.get("departure_date", ""),
-            item.get("return_date", ""),
+            ret_raw,
         )
         if cached:
             fmt_last = f"{cached['price']:,}".replace(",", " ")
@@ -205,7 +208,7 @@ def handle_watchlist_command(watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> s
         fb = int(item.get("flex_days_before", item.get("flex_days", 0)) or 0)
         fa = int(item.get("flex_days_after", item.get("flex_days", 0)) or 0)
         mode_str = str(item.get("flex_mode", "both")).strip().lower() or "both"
-        flex_tag = f" | 🗓 {_format_flex_summary(fb, fa, mode_str, has_return=bool(ret))}" if (fb or fa) else ""
+        flex_tag = f" | 🗓 {_format_flex_summary(fb, fa, mode_str, has_return=bool(ret_raw))}" if (fb or fa) else ""
 
         lines.append(
             f"<b>#{idx}</b> {status_icon} <b>{name}</b>\n"
@@ -407,7 +410,7 @@ def execute_live_check(
         origin = str(item.get("origin", origin)).upper()
         dest = str(item["destination"]).upper()
         dep_date = str(item["departure_date"])
-        ret_date = str(item.get("return_date", ""))
+        ret_date = (item.get("return_date") or "").strip()
         city_name = str(item.get("city_name") or dest)
         watchlist_name = item.get("name")
         target_price_huf = int(item.get("target_price_huf", 0)) or None
@@ -543,7 +546,9 @@ def process_pending_updates(
             return 0
         updates = resp.json().get("result", [])
     except (requests.RequestException, ValueError) as e:
-        print(f"[BOT HÁLÓZATI HIBA] {e}")
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        detail = f"{type(e).__name__} (HTTP {status})" if status is not None else type(e).__name__
+        print(f"[BOT HÁLÓZATI HIBA] {detail}")
         return 0
 
     processed = 0

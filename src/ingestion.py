@@ -76,7 +76,9 @@ def fetch_flight_price(origin: str, destination: str, departure_date: str, retur
         data = response.json()
         log_api_call("google_flights")
     except (requests.RequestException, ValueError) as e:
-        print(f"[INGESTION HIBA] Hálózati vagy API hiba ({origin}->{destination}): {e}")
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        detail = f"{type(e).__name__} (HTTP {status})" if status is not None else type(e).__name__
+        print(f"[INGESTION HIBA] Hálózati vagy API hiba ({origin}->{destination}): {detail}")
         return None
 
     best_flights = data.get("best_flights", []) + data.get("other_flights", [])

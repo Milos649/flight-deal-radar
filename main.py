@@ -83,6 +83,9 @@ def load_active_watchlist(path: Path = WATCHLIST_PATH) -> list[dict]:
     except (OSError, json.JSONDecodeError) as e:
         print(f"⚠️ [WATCHLIST HIBA] Nem sikerült beolvasni a {path.name} fájlt: {e}")
         return []
+    if not isinstance(items, list):
+        print(f"⚠️ [WATCHLIST HIBA] A {path.name} gyökéreleme nem lista.")
+        return []
 
     today_str = datetime.now(timezone.utc).date().isoformat()
     active_items = []
