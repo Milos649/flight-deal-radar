@@ -116,9 +116,11 @@ def deep_check_top_candidates(candidates: list[dict], top_n: int = 3, custom_sta
     pool = candidates
     if custom_stay_days == 0:
         hub_only = [c for c in candidates if c["destination"] in SAME_DAY_CAPABLE_AIRPORTS]
-        if hub_only:
-            print(f"☀️🌙 [EGYNAPOS HUB SZŰRŐ] {len(candidates)} reptérből {len(hub_only)} napi több járatos hub maradt: {[c['destination'] for c in hub_only]}")
-            pool = hub_only
+        if not hub_only:
+            print("☀️🌙 [EGYNAPOS HUB SZŰRŐ] Nincs egynapos útra alkalmas hub a találatok között.")
+            return []
+        print(f"☀️🌙 [EGYNAPOS HUB SZŰRŐ] {len(candidates)} reptérből {len(hub_only)} napi több járatos hub maradt: {[c['destination'] for c in hub_only]}")
+        pool = hub_only
 
     verified_flights = []
     for item in pool[:top_n]:
@@ -140,7 +142,6 @@ def deep_check_top_candidates(candidates: list[dict], top_n: int = 3, custom_sta
 
         if exact_flight:
             exact_flight["city_name"] = item["city_name"]
-            exact_flight["return_date"] = ret_date
             verified_flights.append(exact_flight)
 
     return verified_flights

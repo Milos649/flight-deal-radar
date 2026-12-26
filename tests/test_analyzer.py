@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -19,6 +20,7 @@ import explorer
 import flex_optimizer
 import fx_rates
 import ingestion
+import news_radar
 import notifier
 import visualizer
 from analyzer import evaluate_price_deal
@@ -1172,6 +1174,152 @@ class TestFlightRadarPipeline(unittest.TestCase):
             self.assertIn("múltbeli indulási dátum", r_direct)
             self.assertIn("múltbeli indulási dátum", r_index)
             mock_fetch.assert_not_called()
+
+    @patch("ai_evaluator.time.sleep")
+    @patch("ai_evaluator.fetch_destination_news", return_value=["Calm weather"])
+    @patch("ai_evaluator.genai.Client")
+    def test_ai_evaluator_validates_gemini_json_with_pydantic_schema(self, mock_client_cls, _mock_news, _mock_sleep):
+        bad_schema_resp = MagicMock(text='{"score": 8.0}')  # hiányzó kötelező mezők
+        valid_resp = MagicMock(text=json.dumps({
+            "score": 8.5,
+            "weather_vibe": "Napos, kellemes tavasz",
+            "news_alert": "Minden nyugodt.",
+            "pros": ["Olcsó", "Jó idő"],
+            "cons": ["Hétvégi tömeg"],
+            "summary_hu": "Kiváló ár-érték arányú út. Érdemes foglalni.",
+        }))
+
+        mock_generate = mock_client_cls.return_value.models.generate_content
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(database, "DB_PATH", Path(tmpdir) / "ai_pydantic.db"), \
+             patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "GEMINI_MODELS": "m1,m2"}, clear=False):
+            database.init_db()
+
+            # 1. eset: m1 hiányos JSON-t ad -> Pydantic elutasítja, m2 érvényes választ ad
+            mock_generate.side_effect = [bad_schema_resp, valid_resp]
+            res = ai_evaluator.evaluate_destination("BCN", "2027-05-10", city_name="Barcelona", airline="Wizz Air")
+            self.assertFalse(res["is_fallback"])
+            self.assertEqual(res["score"], 8.5)
+            self.assertEqual(mock_generate.call_count, 2)
+
+            # 2. eset: minden modell érvénytelen sémájú (vagy 1..10 tartományon kívüli / NaN) JSON-t ad -> fallback, nincs hibás cache
+            out_of_range_resp = MagicMock(text=json.dumps({
+                "score": 85.0,
+                "weather_vibe": "Napos",
+                "news_alert": "OK",
+                "pros": ["Olcsó"],
+                "cons": ["Nincs"],
+                "summary_hu": "Teszt.",
+            }))
+            nan_resp = MagicMock(text=json.dumps({
+                "score": "NaN",
+                "weather_vibe": "Napos",
+                "news_alert": "OK",
+                "pros": ["Olcsó"],
+                "cons": ["Nincs"],
+                "summary_hu": "Teszt.",
+            }))
+            mock_generate.reset_mock()
+            mock_generate.side_effect = [out_of_range_resp, nan_resp]
+            fallback = ai_evaluator.evaluate_destination("MAD", "2027-05-10", city_name="Madrid", airline="Ryanair")
+            self.assertTrue(fallback["is_fallback"])
+            self.assertEqual(fallback["score"], 0.0)
+            self.assertIsNone(ai_evaluator.get_cached_evaluation("MAD", 5, "RYANAIR"))
+
+    @patch("explorer.fetch_flight_price")
+    def test_deep_check_same_day_empty_hub_list_returns_empty(self, mock_fetch):
+        non_hub_candidates = [
+            {
+                "origin": "BUD",
+                "destination": "JTR",
+                "city_name": "Szantorini",
+                "departure_date": "2027-06-10",
+                "return_date": "2027-06-15",
+                "explore_price": 22000,
+            },
+            {
+                "origin": "BUD",
+                "destination": "CFU",
+                "city_name": "Korfu",
+                "departure_date": "2027-06-12",
+                "return_date": "2027-06-17",
+                "explore_price": 19000,
+            },
+        ]
+        result = explorer.deep_check_top_candidates(non_hub_candidates, top_n=2, custom_stay_days=0)
+        self.assertEqual(result, [])
+        mock_fetch.assert_not_called()
+
+        # Egyirányú Explore találatnál (return_date=None, custom_stay_days=None) nem írja felül None-ra az "" értéket
+        mock_fetch.return_value = {
+            "origin": "BUD",
+            "destination": "JTR",
+            "departure_date": "2027-06-10",
+            "return_date": "",
+            "price": 21500,
+        }
+        one_way = [{**non_hub_candidates[0], "return_date": None}]
+        verified = explorer.deep_check_top_candidates(one_way, top_n=1, custom_stay_days=None)
+        self.assertEqual(verified[0]["return_date"], "")
+
+    def test_visualizer_normalizes_none_return_date_and_closes_figure_on_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            with patch.object(database, "DB_PATH", tmp_path / "data" / "vis_none.db"), \
+                 patch.object(visualizer, "BASE_DIR", tmp_path):
+                database.init_db()
+                with database.get_db() as conn:
+                    conn.execute("""
+                        INSERT INTO price_history
+                        (origin, destination, departure_date, return_date, airline, price_huf, days_before_departure, scraped_date, scraped_at)
+                        VALUES ('BUD', 'LTN', '2027-05-15', '', 'Wizz Air', 19000, 120, '2026-12-20', '2026-12-20 10:00:00')
+                    """)
+
+                flight_payload = {
+                    "origin": "BUD",
+                    "destination": "LTN",
+                    "departure_date": "2027-05-15",
+                    "return_date": None,
+                    "price": 15000,
+                    "price_insights": {},
+                }
+                with patch("visualizer.pd.read_sql_query", wraps=visualizer.pd.read_sql_query) as spy_sql:
+                    chart_file = visualizer.generate_price_chart(flight_payload)
+                    self.assertEqual(spy_sql.call_args.kwargs["params"], ("BUD", "LTN", "2027-05-15", ""))
+
+                self.assertTrue(os.path.exists(chart_file))
+                self.assertTrue(chart_file.endswith("chart_BUD_LTN_2027-05-15.png"))
+                self.assertEqual(visualizer.plt.get_fignums(), [])
+
+                # Hiba esetén is garantáltan lefut a plt.close(), nem marad nyitott ábra a memóriában
+                visualizer.plt.close("all")
+                with patch("visualizer.plt.savefig", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        visualizer.generate_price_chart(flight_payload)
+                self.assertEqual(visualizer.plt.get_fignums(), [])
+
+    @patch("news_radar.requests.get")
+    def test_news_radar_rss_query_groups_or_terms_in_parentheses(self, mock_get):
+        rss_resp = MagicMock(
+            status_code=200,
+            content=b"<rss><channel><item><title>Test Headline</title></item></channel></rss>",
+        )
+        mock_get.return_value = rss_resp
+
+        headlines = news_radar.fetch_destination_news("Palma de Mallorca", "Ismeretlen")
+        self.assertEqual(headlines, ["Test Headline"])
+        first_url = mock_get.call_args.args[0]
+        decoded_first = urllib.parse.unquote(first_url)
+        self.assertIn('q="Palma de Mallorca" (travel OR flights OR weather OR strike)+when:14d', decoded_first)
+
+        news_radar.fetch_destination_news('Barcelona "El Prat"', 'Wizz "Air"')
+        second_url = mock_get.call_args.args[0]
+        decoded_second = urllib.parse.unquote(second_url)
+        self.assertIn('q="Barcelona El Prat" (travel OR flights OR weather OR strike OR "Wizz Air")+when:14d', decoded_second)
+
+        mock_get.reset_mock()
+        self.assertEqual(news_radar.fetch_destination_news('  ""  ', "Wizz Air"), [])
+        mock_get.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

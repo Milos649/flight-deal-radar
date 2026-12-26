@@ -7,9 +7,16 @@ def fetch_destination_news(city_name: str, airline: str = "") -> list[str]:
     Lekéri a legfrissebb híreket a célállomásról és a légitársaságról a Google News RSS-ből (0 API költség).
     Fókusz: sztrájkok, időjárási anomáliák, turizmus, repülőjegy árak.
     """
-    query = f"{city_name} travel OR flights OR weather OR strike"
-    if airline and airline != "Ismeretlen":
-        query += f" OR {airline}"
+    clean_city = (city_name or "").replace('"', "").strip()
+    if not clean_city:
+        return []
+
+    terms = ["travel", "flights", "weather", "strike"]
+    clean_airline = (airline or "").replace('"', "").strip()
+    if clean_airline and clean_airline.lower() not in ("ismeretlen", "unknown"):
+        terms.append(f'"{clean_airline}"' if " " in clean_airline else clean_airline)
+
+    query = f'"{clean_city}" ({" OR ".join(terms)})'
         
     encoded_query = urllib.parse.quote(query)
     rss_url = f"https://news.google.com/rss/search?q={encoded_query}+when:14d&hl=en-US&gl=US&ceid=US:en"

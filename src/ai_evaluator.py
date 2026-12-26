@@ -12,7 +12,7 @@ from news_radar import fetch_destination_news
 load_dotenv()
 
 class DestinationReview(BaseModel):
-    score: float = Field(description="Pontszám 1.0-tól 10.0-ig (időjárás, élmény és aktuális hírek alapján).")
+    score: float = Field(ge=1.0, le=10.0, description="Pontszám 1.0-tól 10.0-ig (időjárás, élmény és aktuális hírek alapján).")
     weather_vibe: str = Field(description="Rövid, 3-5 szavas összegzés a várható időjárásról.")
     news_alert: str = Field(description="1 mondatos összegzés az aktuális hírekről (van-e sztrájk, vihar, vagy minden nyugodt).")
     pros: list[str] = Field(description="Top 2-3 érv az utazás mellett.")
@@ -43,7 +43,7 @@ def normalize_airline_key(airline: str) -> str:
 
 def evaluate_destination(destination_code: str, departure_date: str, city_name: str = "", airline: str = "") -> dict:
     travel_month = datetime.strptime(departure_date, "%Y-%m-%d").month
-    target_name = city_name if city_name else destination_code
+    target_name = (city_name or "").strip() or destination_code
     deterministic_eur = get_deterministic_daily_cost(destination_code)
     airline_key = normalize_airline_key(airline)
 
@@ -95,7 +95,7 @@ def evaluate_destination(destination_code: str, departure_date: str, city_name: 
                     temperature=0.3
                 )
             )
-            result_dict = json.loads(response.text)
+            result_dict = DestinationReview.model_validate_json(response.text).model_dump()
             result_dict["daily_budget_eur"] = deterministic_eur
             result_dict["is_fallback"] = False
             save_evaluation_to_cache(destination_code, travel_month, result_dict, airline_key)

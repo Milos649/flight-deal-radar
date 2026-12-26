@@ -14,7 +14,7 @@ def generate_price_chart(flight_data: dict) -> str:
     origin = flight_data["origin"]
     destination = flight_data["destination"]
     dep_date = flight_data["departure_date"]
-    ret_date = flight_data.get("return_date", "")
+    ret_date = flight_data.get("return_date") or ""
 
     insights = flight_data.get("price_insights", {})
     google_raw = insights.get("price_history", [])
@@ -53,61 +53,63 @@ def generate_price_chart(flight_data: dict) -> str:
     else:
         last_dt = df["dt"].iloc[-1]
 
-    plt.figure(figsize=(9, 4.5))
-    plt.plot(df["dt"], df["price_huf"], marker="o", markersize=4, linestyle="-", color="#1f77b4", linewidth=2, label="Ártörténet")
+    try:
+        plt.figure(figsize=(9, 4.5))
+        plt.plot(df["dt"], df["price_huf"], marker="o", markersize=4, linestyle="-", color="#1f77b4", linewidth=2, label="Ártörténet")
 
-    median_price = flight_data.get("median_price")
-    if median_price:
-        formatted_med = f"{int(median_price):,}".replace(",", " ")
-        plt.axhline(
-            y=int(median_price),
-            color="#ff7f0e",
-            linestyle="--",
-            linewidth=1.3,
-            alpha=0.85,
-            label=f"Medián ({formatted_med} Ft)",
+        median_price = flight_data.get("median_price")
+        if median_price:
+            formatted_med = f"{int(median_price):,}".replace(",", " ")
+            plt.axhline(
+                y=int(median_price),
+                color="#ff7f0e",
+                linestyle="--",
+                linewidth=1.3,
+                alpha=0.85,
+                label=f"Medián ({formatted_med} Ft)",
+            )
+
+        target_price = flight_data.get("target_price_huf")
+        if target_price:
+            formatted_tgt = f"{int(target_price):,}".replace(",", " ")
+            plt.axhline(
+                y=int(target_price),
+                color="#2ca02c",
+                linestyle=":",
+                linewidth=1.6,
+                alpha=0.9,
+                label=f"Célár ({formatted_tgt} Ft)",
+            )
+
+        formatted_last = f"{current_price:,}".replace(",", " ")
+
+        plt.scatter(last_dt, current_price, color="#d62728", s=110, zorder=5, label="Jelenlegi ár")
+        plt.annotate(
+            f" {formatted_last} Ft",
+            (last_dt, current_price),
+            textcoords="offset points",
+            xytext=(5, 5),
+            color="#d62728",
+            fontsize=11,
+            fontweight="bold"
         )
 
-    target_price = flight_data.get("target_price_huf")
-    if target_price:
-        formatted_tgt = f"{int(target_price):,}".replace(",", " ")
-        plt.axhline(
-            y=int(target_price),
-            color="#2ca02c",
-            linestyle=":",
-            linewidth=1.6,
-            alpha=0.9,
-            label=f"Célár ({formatted_tgt} Ft)",
-        )
+        date_title = f"{dep_date} -> {ret_date}" if ret_date else dep_date
+        plt.title(f"60 Napos Ártrend: {origin} -> {destination} ({date_title})", fontsize=13, pad=12, fontweight="bold")
+        plt.xlabel("Dátum", fontsize=10)
+        plt.ylabel("Ár (HUF)", fontsize=10)
+        plt.grid(True, linestyle="--", alpha=0.5)
+        plt.legend(loc="upper right", fontsize=9)
 
-    formatted_last = f"{current_price:,}".replace(",", " ")
+        plt.gca().xaxis.set_major_formatter(mdates.DateFormatter("%m.%d"))
+        plt.xticks(rotation=25)
+        plt.tight_layout()
 
-    plt.scatter(last_dt, current_price, color="#d62728", s=110, zorder=5, label="Jelenlegi ár")
-    plt.annotate(
-        f" {formatted_last} Ft",
-        (last_dt, current_price),
-        textcoords="offset points",
-        xytext=(5, 5),
-        color="#d62728",
-        fontsize=11,
-        fontweight="bold"
-    )
-
-    date_title = f"{dep_date} -> {ret_date}" if ret_date else dep_date
-    plt.title(f"60 Napos Ártrend: {origin} -> {destination} ({date_title})", fontsize=13, pad=12, fontweight="bold")
-    plt.xlabel("Dátum", fontsize=10)
-    plt.ylabel("Ár (HUF)", fontsize=10)
-    plt.grid(True, linestyle="--", alpha=0.5)
-    plt.legend(loc="upper right", fontsize=9)
-
-    plt.gca().xaxis.set_major_formatter(mdates.DateFormatter("%m.%d"))
-    plt.xticks(rotation=25)
-    plt.tight_layout()
-
-    date_suffix = f"_{dep_date}" + (f"_{ret_date}" if ret_date else "")
-    img_path = BASE_DIR / "data" / f"chart_{origin}_{destination}{date_suffix}.png"
-    img_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.savefig(img_path, dpi=150)
-    plt.close()
+        date_suffix = f"_{dep_date}" + (f"_{ret_date}" if ret_date else "")
+        img_path = BASE_DIR / "data" / f"chart_{origin}_{destination}{date_suffix}.png"
+        img_path.parent.mkdir(parents=True, exist_ok=True)
+        plt.savefig(img_path, dpi=150)
+    finally:
+        plt.close()
 
     return str(img_path)
