@@ -40,7 +40,10 @@ def main():
     print("📱 Nyisd meg a Telegramot és küldd el a /help vagy /watchlist parancsot (leállítás: Ctrl+C).")
     try:
         while True:
-            process_pending_updates(poll_timeout=max(1, args.poll_timeout))
+            try:
+                process_pending_updates(poll_timeout=max(1, args.poll_timeout))
+            except Exception as e:
+                print(f"[TELEGRAM BOT HIBA] {type(e).__name__}: {e}")
             time.sleep(0.5)
     except KeyboardInterrupt:
         print("\n👋 [TELEGRAM BOT] Leállítva.")

@@ -28,11 +28,12 @@ def generate_flex_date_pairs(
     """
     Előállítja a vizsgálandó alternatív (alt_dep, alt_ret, leírás) dátumpárokat az alap dátum nélkül.
 
-    Támogatott módok (flex_mode):
-    - 'both' (alapértelmezett): korábbi ÉS későbbi indulást, valamint korábbi ÉS későbbi
-      hazautat is vizsgál (rövidebb, eltolt és hosszabb "nyaralás" opciók egyaránt).
-    - 'extend': nem rövidíti meg az eseményt, csak korábbi érkezést (-before..0) és/vagy későbbi hazautat (0..+after) vizsgál.
-    - 'shift': az út hosszát megtartva tolja el az egész utat ±napokkal.
+    Támogatott módok (flex_mode) és a (flex_days_before, flex_days_after) pár jelentése:
+    - 'both' (alapértelmezett): indulás ±flex_days_before nap ÉS hazaút ±flex_days_after nap
+      (rövidebb, eltolt és hosszabb "nyaralás" opciók egyaránt; egyirányúnál: -before..+after nap).
+    - 'extend': nem rövidíti meg az eseményt, csak korábbi érkezést (-flex_days_before..0)
+      és/vagy későbbi hazautat (0..+flex_days_after) vizsgál.
+    - 'shift': az út hosszát megtartva tolja el az egész utat -flex_days_before..+flex_days_after nappal.
     """
     days_before = flex_days if flex_days_before is None else max(0, int(flex_days_before))
     days_after = flex_days if flex_days_after is None else max(0, int(flex_days_after))

@@ -2,6 +2,7 @@ import html
 import json
 import os
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 import requests
@@ -37,21 +38,56 @@ def _is_valid_date(date_str: str) -> bool:
         return False
 
 
+class WatchlistFileError(Exception):
+    """A watchlist.json olvasási, írási vagy JSON formátumhibája."""
+
+
+def _is_ascii_uint(value: str) -> bool:
+    return value.isascii() and value.isdigit()
+
+
+def _format_flex_summary(fb: int, fa: int, mode: str, has_return: bool = True) -> str:
+    safe_mode = html.escape(mode)
+    if not has_return:
+        return f"indulás -{fb} / +{fa} nap (egyirányú)"
+    if mode == "shift":
+        return f"eltolás -{fb} / +{fa} nap ({safe_mode})"
+    if mode == "extend":
+        return f"indulás -{fb}, vissza +{fa} nap ({safe_mode})"
+    return f"indulás ±{fb}, vissza ±{fa} nap ({safe_mode})"
+
+
 def _load_all_watchlist_items(watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> list[dict]:
     if not watchlist_path.exists():
         return []
     try:
-        data = json.loads(watchlist_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (OSError, json.JSONDecodeError):
-        return []
+        raw = watchlist_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (json.JSONDecodeError, OSError) as e:
+        raise WatchlistFileError(str(e)) from e
+    if not isinstance(data, list):
+        raise WatchlistFileError("A watchlist.json gyökéreleme nem lista")
+    return data
 
 
 def _save_all_watchlist_items(items: list[dict], watchlist_path: Path = DEFAULT_WATCHLIST_PATH):
-    watchlist_path.write_text(
-        json.dumps(items, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        watchlist_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(watchlist_path.parent),
+            prefix=f".{watchlist_path.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+            os.replace(tmp_name, watchlist_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.remove(tmp_name)
+            raise
+    except OSError as e:
+        raise WatchlistFileError(str(e)) from e
 
 
 def send_bot_text(text: str, chat_id: str | None = None, token: str | None = None) -> bool:
@@ -86,7 +122,7 @@ def register_bot_commands(token: str | None = None):
         {"command": "add", "description": "Új út hozzáadása: /add IATA INDULÁS [VISSZA] CÉLÁR NÉV"},
         {"command": "check", "description": "Azonnali élő árellenőrzés (#sorszám vagy IATA DÁTUM)"},
         {"command": "quota", "description": "Havi SerpApi kreditállás és árfolyam"},
-        {"command": "flex", "description": "Rugalmas ±nap beállítása: /flex # ELŐTTE UTÁNA [mód]"},
+        {"command": "flex", "description": "Rugalmas dátumok: /flex # N1 N2 [both|extend|shift]"},
         {"command": "toggle", "description": "Watchlist tétel ki-/bekapcsolása sorszám alapján"},
         {"command": "remove", "description": "Watchlist tétel törlése sorszám alapján"},
         {"command": "help", "description": "Parancsok és példák megjelenítése"},
@@ -108,7 +144,8 @@ def build_help_message() -> str:
         "• <code>/watchlist</code> – Figyelt utak és utolsó ismert áruk\n"
         "• <code>/add OTP 2027-07-07 2027-07-12 45000 Beach Please</code> – Új oda-vissza út\n"
         "• <code>/add LTN 2027-05-15 - 15000 London egyirányú</code> – Új egyirányú út\n"
-        "• <code>/flex 1 1 1 both</code> – ±1 napos rugalmas keresés a #1 tételre (<code>both</code> / <code>extend</code> / <code>shift</code>)\n"
+        "• <code>/flex 1 1 1 both</code> – Rugalmas dátumok a #1 tételre "
+        "(<code>both</code>: ind. ±N1 / vissza ±N2; <code>shift</code>: -N1/+N2 eltolás; <code>extend</code>: -N1/+N2 bővítés)\n"
         "• <code>/toggle 1</code> – #1 tétel szüneteltetése / aktiválása\n"
         "• <code>/remove 1</code> – #1 tétel törlése\n\n"
         "🔎 <b>Élő lekérdezés &amp; FinOps:</b>\n"
@@ -174,7 +211,8 @@ def handle_watchlist_command(watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> s
 
         fb = int(item.get("flex_days_before", item.get("flex_days", 0)) or 0)
         fa = int(item.get("flex_days_after", item.get("flex_days", 0)) or 0)
-        flex_tag = f" | 🗓 ±{fb}/{fa} nap ({html.escape(str(item.get('flex_mode', 'both')))})" if (fb or fa) else ""
+        mode_str = str(item.get("flex_mode", "both")).strip().lower() or "both"
+        flex_tag = f" | 🗓 {_format_flex_summary(fb, fa, mode_str, has_return=bool(ret))}" if (fb or fa) else ""
 
         lines.append(
             f"<b>#{idx}</b> {status_icon} <b>{name}</b>\n"
@@ -218,7 +256,7 @@ def handle_add_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHLIST
             return "⚠️ A visszaút dátuma nem lehet korábbi az indulásnál!"
         price_token = args[3].strip()
         name_tokens = args[4:]
-    elif third.isdigit():
+    elif _is_ascii_uint(third):
         ret_date = ""
         price_token = third
         name_tokens = args[3:]
@@ -228,7 +266,7 @@ def handle_add_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHLIST
             "Használj <code>YYYY-MM-DD</code> dátumot, vagy <code>-</code> jelet egyirányú úthoz."
         )
 
-    if not price_token.isdigit() or int(price_token) <= 0:
+    if not _is_ascii_uint(price_token) or int(price_token) <= 0:
         return f"⚠️ A célárnak pozitív egész számnak kell lennie (pl. <code>45000</code>): <code>{html.escape(price_token)}</code>"
 
     target_price = int(price_token)
@@ -268,7 +306,7 @@ def handle_add_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHLIST
 
 
 def handle_toggle_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> str:
-    if not args or not args[0].lstrip("#").isdigit():
+    if not args or not _is_ascii_uint(args[0].lstrip("#")):
         return "⚠️ Add meg a tétel sorszámát! Példa: <code>/toggle 1</code>"
     idx = int(args[0].lstrip("#"))
     items = _load_all_watchlist_items(watchlist_path)
@@ -284,7 +322,7 @@ def handle_toggle_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHL
 
 
 def handle_remove_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> str:
-    if not args or not args[0].lstrip("#").isdigit():
+    if not args or not _is_ascii_uint(args[0].lstrip("#")):
         return "⚠️ Add meg a törlendő tétel sorszámát! Példa: <code>/remove 1</code>"
     idx = int(args[0].lstrip("#"))
     items = _load_all_watchlist_items(watchlist_path)
@@ -298,10 +336,18 @@ def handle_remove_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHL
 
 
 def handle_flex_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> str:
-    """/flex <SORSZÁM> <INDULÁS_NAP> <VISSZA_NAP> [both|extend|shift]"""
-    if len(args) < 3 or not args[0].lstrip("#").isdigit() or not args[1].isdigit() or not args[2].isdigit():
+    """/flex <SORSZÁM> <N1> <N2> [both|extend|shift]"""
+    if (
+        len(args) < 3
+        or not _is_ascii_uint(args[0].lstrip("#"))
+        or not _is_ascii_uint(args[1])
+        or not _is_ascii_uint(args[2])
+    ):
         return (
-            "⚠️ <b>Használat:</b> <code>/flex &lt;sorszám&gt; &lt;indulás_±nap&gt; &lt;vissza_±nap&gt; [both|extend|shift]</code>\n"
+            "⚠️ <b>Használat:</b> <code>/flex &lt;sorszám&gt; &lt;N1&gt; &lt;N2&gt; [both|extend|shift]</code>\n"
+            "• <code>both</code>: indulás <b>±N1</b> nap, hazaút <b>±N2</b> nap\n"
+            "• <code>shift</code>: teljes út eltolása <b>-N1 / +N2</b> nappal (azonos hossz)\n"
+            "• <code>extend</code>: korábbi indulás <b>-N1</b>, későbbi hazaút <b>+N2</b> nap\n"
             "Példa: <code>/flex 1 1 1 both</code> (kikapcsolás: <code>/flex 1 0 0</code>)"
         )
 
@@ -329,9 +375,10 @@ def handle_flex_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHLIS
     name = html.escape(str(item.get("name") or item.get("destination")))
     if before == 0 and after == 0:
         return f"🗓 <b>#{idx} {name}:</b> rugalmas dátumkeresés kikapcsolva."
+    summary = _format_flex_summary(before, after, mode, has_return=bool(item.get("return_date")))
     return (
         f"✅ <b>#{idx} {name}</b> rugalmas dátumablak frissítve:\n"
-        f"• Tartomány: <b>-{before} / +{after} nap</b> (mód: <code>{mode}</code>)"
+        f"• Tartomány: <b>{summary}</b>"
     )
 
 
@@ -358,7 +405,7 @@ def execute_live_check(
     target_price_huf = None
 
     first = args[0].lstrip("#")
-    if first.isdigit():
+    if _is_ascii_uint(first):
         idx = int(first)
         items = _load_all_watchlist_items(watchlist_path)
         if idx < 1 or idx > len(items):
@@ -389,6 +436,10 @@ def execute_live_check(
                     return "⚠️ A visszaút dátuma nem lehet korábbi az indulásnál!"
                 city_tokens = args[3:]
         city_name = " ".join(city_tokens).strip() or dest
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    if not _is_valid_date(dep_date) or dep_date < today_str:
+        return f"⚠️ Érvénytelen vagy múltbeli indulási dátum (YYYY-MM-DD szükséges): <code>{html.escape(dep_date)}</code>"
 
     if not can_make_api_call():
         return "🛑 <b>FinOps Kvóta Vészfék:</b> Elérted a havi SerpApi keretet, az élő lekérdezés blokkolva!"
@@ -439,22 +490,29 @@ def dispatch_command(
     cmd = parts[0].split("@")[0].lower()
     args = parts[1:]
 
-    if cmd in ("/start", "/help"):
-        return build_help_message()
-    if cmd in ("/quota", "/kvota", "/status"):
-        return handle_quota_command(watchlist_path=watchlist_path)
-    if cmd in ("/watchlist", "/list", "/wl"):
-        return handle_watchlist_command(watchlist_path=watchlist_path)
-    if cmd == "/add":
-        return handle_add_command(args, watchlist_path=watchlist_path)
-    if cmd == "/toggle":
-        return handle_toggle_command(args, watchlist_path=watchlist_path)
-    if cmd in ("/remove", "/del"):
-        return handle_remove_command(args, watchlist_path=watchlist_path)
-    if cmd == "/flex":
-        return handle_flex_command(args, watchlist_path=watchlist_path)
-    if cmd == "/check":
-        return execute_live_check(args, chat_id=chat_id, token=token, watchlist_path=watchlist_path)
+    try:
+        if cmd in ("/start", "/help"):
+            return build_help_message()
+        if cmd in ("/quota", "/kvota", "/status"):
+            return handle_quota_command(watchlist_path=watchlist_path)
+        if cmd in ("/watchlist", "/list", "/wl"):
+            return handle_watchlist_command(watchlist_path=watchlist_path)
+        if cmd == "/add":
+            return handle_add_command(args, watchlist_path=watchlist_path)
+        if cmd == "/toggle":
+            return handle_toggle_command(args, watchlist_path=watchlist_path)
+        if cmd in ("/remove", "/del"):
+            return handle_remove_command(args, watchlist_path=watchlist_path)
+        if cmd == "/flex":
+            return handle_flex_command(args, watchlist_path=watchlist_path)
+        if cmd == "/check":
+            return execute_live_check(args, chat_id=chat_id, token=token, watchlist_path=watchlist_path)
+    except WatchlistFileError as e:
+        print(f"[WATCHLIST HIBA] {e}")
+        return (
+            "❌ <b>Hibás watchlist.json!</b> Javítsd a fájl JSON formátumát; "
+            "a meglévő adatok védelme érdekében a művelet megszakadt."
+        )
 
     return f"❓ Ismeretlen parancs: <code>{html.escape(cmd)}</code>\nKüldd a <code>/help</code> parancsot a listához!"
 
@@ -512,12 +570,21 @@ def process_pending_updates(
             continue
 
         print(f"📩 [BOT PARANCS] {text}")
-        reply = dispatch_command(
-            text,
-            chat_id=expected_chat,
-            token=bot_token,
-            watchlist_path=watchlist_path,
-        )
+        try:
+            reply = dispatch_command(
+                text,
+                chat_id=expected_chat,
+                token=bot_token,
+                watchlist_path=watchlist_path,
+            )
+        except Exception as e:
+            print(f"[BOT PARANCS HIBA] {type(e).__name__}: {e}")
+            send_bot_text(
+                "❌ <b>Váratlan hiba történt a parancs feldolgozásakor.</b>",
+                chat_id=expected_chat,
+                token=bot_token,
+            )
+            continue
         if reply:
             send_bot_text(reply, chat_id=expected_chat, token=bot_token)
         processed += 1

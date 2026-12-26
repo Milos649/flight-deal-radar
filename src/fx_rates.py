@@ -1,17 +1,25 @@
 from datetime import datetime
+import time
 import requests
 from database import get_deterministic_daily_cost
 
 FALLBACK_EUR_HUF = 405.0
+FX_CACHE_TTL_SECONDS = 6 * 3600
 _cached_eur_huf: float | None = None
+_cached_eur_huf_at: float | None = None
 
 def get_eur_huf_rate() -> tuple[float, bool]:
     """
-    Lekéri az aktuális EUR -> HUF árfolyamot (0 SerpApi kredit, kulcs nélküli API).
+    Lekéri az aktuális EUR -> HUF árfolyamot (0 SerpApi kredit, kulcs nélküli API, 6 órás TTL).
     Visszatérési érték: (árfolyam, live_e).
     """
-    global _cached_eur_huf
-    if _cached_eur_huf is not None:
+    global _cached_eur_huf, _cached_eur_huf_at
+    now_ts = time.monotonic()
+    if (
+        _cached_eur_huf is not None
+        and _cached_eur_huf_at is not None
+        and (now_ts - _cached_eur_huf_at) < FX_CACHE_TTL_SECONDS
+    ):
         return _cached_eur_huf, True
 
     try:
@@ -23,11 +31,12 @@ def get_eur_huf_rate() -> tuple[float, bool]:
         if resp.status_code == 200:
             rate = float(resp.json()["rates"]["HUF"])
             _cached_eur_huf = rate
+            _cached_eur_huf_at = now_ts
             return rate, True
     except (requests.RequestException, KeyError, ValueError, TypeError):
         pass
 
-    return FALLBACK_EUR_HUF, False
+    return (_cached_eur_huf if _cached_eur_huf is not None else FALLBACK_EUR_HUF), False
 
 def calculate_total_trip_cost(
     flight_price_huf: int,

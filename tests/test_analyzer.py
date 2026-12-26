@@ -17,6 +17,7 @@ import bot_handler
 import database
 import explorer
 import flex_optimizer
+import fx_rates
 import ingestion
 import notifier
 import visualizer
@@ -996,6 +997,181 @@ class TestFlightRadarPipeline(unittest.TestCase):
     def test_radar_workflow_has_concurrency_guard(self):
         wf_text = (ROOT_DIR / ".github" / "workflows" / "radar.yml").read_text(encoding="utf-8")
         self.assertIn("\nconcurrency:\n  group: flight-deal-radar\n  cancel-in-progress: false\n", wf_text)
+
+    def test_corrupt_watchlist_not_overwritten_and_atomic_save_leaves_no_tmp(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            wl_file = tmp_path / "watchlist.json"
+            corrupt_raw = '[{"name": "Meglévő fontos út", "destination": "OTP",]'
+            wl_file.write_text(corrupt_raw, encoding="utf-8")
+
+            with self.assertRaises(bot_handler.WatchlistFileError):
+                bot_handler._load_all_watchlist_items(wl_file)
+
+            reply = bot_handler.dispatch_command(
+                "/add BGY 2099-04-10 2099-04-12 25000 Milánó",
+                watchlist_path=wl_file,
+            )
+            self.assertIn("Hibás watchlist.json", reply)
+            self.assertEqual(wl_file.read_text(encoding="utf-8"), corrupt_raw)
+
+            valid_file = tmp_path / "valid_watchlist.json"
+            bot_handler._save_all_watchlist_items([{"destination": "BGY", "active": True}], valid_file)
+            self.assertEqual(json.loads(valid_file.read_text(encoding="utf-8"))[0]["destination"], "BGY")
+            self.assertEqual(list(tmp_path.glob("*.tmp")), [])
+
+            # Egy nem-watchlist eredetű OSError (pl. grafikon mentésnél) nem állíthatja, hogy a watchlist.json hibás
+            with patch("bot_handler.execute_live_check", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    bot_handler.dispatch_command("/check BGY 2099-04-10", watchlist_path=valid_file)
+
+    @patch("bot_handler.send_bot_text", return_value=True)
+    @patch("bot_handler.requests.get")
+    def test_unicode_digits_and_dispatch_exception_do_not_stop_polling(self, mock_get, mock_send):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = Path(tmpdir) / "watchlist.json"
+            wl_file.write_text("[]", encoding="utf-8")
+
+            for bad_cmd in (
+                "/toggle ²",
+                "/remove ²",
+                "/flex 1 ² 1",
+                "/add OTP 2099-07-07 2099-07-12 ²",
+                "/add OTP 2099-07-07 ²",
+                "/check ²",
+            ):
+                reply = bot_handler.dispatch_command(bad_cmd, watchlist_path=wl_file)
+                self.assertTrue(reply.startswith("⚠️"), msg=bad_cmd)
+
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = {
+                "ok": True,
+                "result": [
+                    {"update_id": 10, "message": {"chat": {"id": 12345}, "text": "/boom"}},
+                    {"update_id": 11, "message": {"chat": {"id": 12345}, "text": "/help"}},
+                ],
+            }
+            mock_get.return_value = mock_resp
+
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "poll_exc.db"), \
+                 patch("bot_handler.dispatch_command", side_effect=[RuntimeError("teszt hiba"), "Súgó OK"]):
+                database.init_db()
+                processed = bot_handler.process_pending_updates(
+                    poll_timeout=0,
+                    token="tok",
+                    allowed_chat_id="12345",
+                    watchlist_path=wl_file,
+                )
+                self.assertEqual(processed, 1)
+                self.assertEqual(database.get_bot_offset(), 12)
+                self.assertEqual(mock_send.call_count, 2)
+                self.assertIn("Váratlan hiba", mock_send.call_args_list[0].args[0])
+                self.assertEqual(mock_send.call_args_list[1].args[0], "Súgó OK")
+
+    @patch("fx_rates.requests.get")
+    @patch("fx_rates.time.monotonic")
+    def test_fx_rate_cache_refreshes_after_ttl(self, mock_mono, mock_get):
+        resp1 = MagicMock(status_code=200)
+        resp1.json.return_value = {"rates": {"HUF": 401.0}}
+        resp2 = MagicMock(status_code=200)
+        resp2.json.return_value = {"rates": {"HUF": 412.5}}
+        mock_get.side_effect = [resp1, resp2, fx_rates.requests.RequestException("timeout")]
+
+        orig_rate, orig_at = fx_rates._cached_eur_huf, fx_rates._cached_eur_huf_at
+        try:
+            fx_rates._cached_eur_huf = None
+            fx_rates._cached_eur_huf_at = None
+
+            mock_mono.return_value = 1000.0
+            self.assertEqual(fx_rates.get_eur_huf_rate(), (401.0, True))
+            self.assertEqual(mock_get.call_count, 1)
+
+            # TTL-en belül (1 óra múlva) cache-ből szolgál ki
+            mock_mono.return_value = 1000.0 + 3600.0
+            self.assertEqual(fx_rates.get_eur_huf_rate(), (401.0, True))
+            self.assertEqual(mock_get.call_count, 1)
+
+            # TTL lejárta után (>6 óra) újrakéri az árfolyamot
+            mock_mono.return_value = 1000.0 + fx_rates.FX_CACHE_TTL_SECONDS + 1.0
+            self.assertEqual(fx_rates.get_eur_huf_rate(), (412.5, True))
+            self.assertEqual(mock_get.call_count, 2)
+
+            # Átmeneti API hiba esetén a legutóbbi valós árfolyamot tartja meg (is_live=False)
+            mock_mono.return_value = 1000.0 + 2 * fx_rates.FX_CACHE_TTL_SECONDS + 2.0
+            self.assertEqual(fx_rates.get_eur_huf_rate(), (412.5, False))
+            self.assertEqual(mock_get.call_count, 3)
+        finally:
+            fx_rates._cached_eur_huf, fx_rates._cached_eur_huf_at = orig_rate, orig_at
+
+    def test_flex_help_and_watchlist_labels_distinguish_both_and_shift(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = Path(tmpdir) / "watchlist.json"
+            wl_file.write_text(json.dumps([
+                {
+                    "name": "Both Út",
+                    "destination": "OTP",
+                    "departure_date": "2099-07-07",
+                    "return_date": "2099-07-12",
+                    "target_price_huf": 45000,
+                    "flex_mode": "both",
+                    "flex_days_before": 1,
+                    "flex_days_after": 2,
+                    "active": True,
+                },
+                {
+                    "name": "Shift Út",
+                    "destination": "BGY",
+                    "departure_date": "2099-08-10",
+                    "return_date": "2099-08-14",
+                    "target_price_huf": 30000,
+                    "flex_mode": "shift",
+                    "flex_days_before": 1,
+                    "flex_days_after": 2,
+                    "active": True,
+                },
+                {
+                    "name": "Egyirányú Út",
+                    "destination": "LTN",
+                    "departure_date": "2099-05-15",
+                    "return_date": "",
+                    "target_price_huf": 15000,
+                    "active": True,
+                },
+            ]), encoding="utf-8")
+            with patch.object(database, "DB_PATH", Path(tmpdir) / "flex_lbl.db"):
+                database.init_db()
+                usage = bot_handler.dispatch_command("/flex", watchlist_path=wl_file)
+                self.assertIn("indulás <b>±N1</b>", usage)
+                self.assertIn("eltolása <b>-N1 / +N2</b>", usage)
+
+                oneway_flex = bot_handler.dispatch_command("/flex 3 1 2", watchlist_path=wl_file)
+                self.assertIn("indulás -1 / +2 nap (egyirányú)", oneway_flex)
+                self.assertNotIn("hazaút", oneway_flex)
+
+                wl_txt = bot_handler.dispatch_command("/watchlist", watchlist_path=wl_file)
+                self.assertIn("indulás ±1, vissza ±2 nap (both)", wl_txt)
+                self.assertIn("eltolás -1 / +2 nap (shift)", wl_txt)
+                self.assertIn("indulás -1 / +2 nap (egyirányú)", wl_txt)
+
+    @patch("bot_handler.fetch_flight_price")
+    def test_bot_check_rejects_past_departure_dates_without_api_call(self, mock_fetch):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = Path(tmpdir) / "watchlist.json"
+            wl_file.write_text(json.dumps([{
+                "name": "Lejárt Út",
+                "destination": "BGY",
+                "departure_date": "2020-03-15",
+                "return_date": "2020-03-17",
+                "target_price_huf": 25000,
+                "active": True,
+            }]), encoding="utf-8")
+
+            r_direct = bot_handler.dispatch_command("/check BGY 2020-03-15", watchlist_path=wl_file)
+            r_index = bot_handler.dispatch_command("/check 1", watchlist_path=wl_file)
+            self.assertIn("múltbeli indulási dátum", r_direct)
+            self.assertIn("múltbeli indulási dátum", r_index)
+            mock_fetch.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
