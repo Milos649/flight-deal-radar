@@ -6,7 +6,6 @@ from database import can_make_api_call, log_api_call
 from ingestion import fetch_flight_price
 
 load_dotenv()
-SERPAPI_KEY = os.getenv("SERPAPI_KEY")
 
 REGION_IDS = {
     "GREECE": "/m/035qy",
@@ -51,6 +50,10 @@ def discover_cheapest_destinations(
     max_price_huf: int = 55000,
     max_stops: int = 1
 ) -> list[dict]:
+    api_key = (os.getenv("SERPAPI_KEY") or "").strip()
+    if not api_key:
+        print("[HIBA] Hiányzó SERPAPI_KEY! Explore API hívás kihagyva.")
+        return []
     if not can_make_api_call():
         return []
 
@@ -66,7 +69,7 @@ def discover_cheapest_destinations(
         "stops": str(max_stops),
         "currency": "HUF",
         "hl": "hu",
-        "api_key": SERPAPI_KEY
+        "api_key": api_key
     }
 
     print(f"\n🌐 [EXPLORE RADAR] Legolcsóbb utak keresése: {origin} -> {region_key} ({month}. hónap)...")

@@ -22,6 +22,7 @@ import explorer
 import flex_optimizer
 import fx_rates
 import ingestion
+import main
 import news_radar
 import notifier
 import visualizer
@@ -372,7 +373,8 @@ class TestFlightRadarPipeline(unittest.TestCase):
         }
         mock_get.return_value = mock_resp
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.dict(os.environ, {"SERPAPI_KEY": "test-serp-key"}, clear=False):
             with patch.object(database, "DB_PATH", Path(tmpdir) / "ing_test.db"):
                 database.init_db()
                 flight = ingestion.fetch_flight_price("BUD", "OTP", tomorrow_str)
@@ -994,7 +996,8 @@ class TestFlightRadarPipeline(unittest.TestCase):
         mock_exp_get.return_value = bad_resp
         mock_ing_get.return_value = bad_resp
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.dict(os.environ, {"SERPAPI_KEY": "test-serp-key"}, clear=False):
             with patch.object(database, "DB_PATH", Path(tmpdir) / "bad_json.db"):
                 database.init_db()
                 self.assertEqual(explorer.discover_cheapest_destinations("BUD", "ITALY"), [])
@@ -1523,6 +1526,7 @@ class TestFlightRadarPipeline(unittest.TestCase):
 
         buf = io.StringIO()
         with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.dict(os.environ, {"SERPAPI_KEY": "test-serp-key"}, clear=False), \
              patch.object(database, "DB_PATH", Path(tmpdir) / "sec_log.db"), \
              redirect_stdout(buf):
             database.init_db()
@@ -1534,6 +1538,106 @@ class TestFlightRadarPipeline(unittest.TestCase):
         self.assertIn("ConnectionError", logs)
         self.assertNotIn("SUPER_SECRET_SERP_KEY", logs)
         self.assertNotIn("SUPER_SECRET_TG_TOKEN", logs)
+
+    @patch("ingestion.requests.get")
+    @patch("explorer.requests.get")
+    def test_missing_serpapi_key_skips_http_and_default_gemini_models_clean(self, mock_exp_get, mock_ing_get):
+        for dead_model in ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"):
+            self.assertNotIn(dead_model, ai_evaluator.DEFAULT_GEMINI_MODELS)
+
+        with patch.dict(os.environ, {"SERPAPI_KEY": "   "}, clear=False):
+            self.assertEqual(explorer.discover_cheapest_destinations("BUD", "ITALY"), [])
+            self.assertIsNone(ingestion.fetch_flight_price("BUD", "OTP", "2099-07-07"))
+            mock_exp_get.assert_not_called()
+            mock_ing_get.assert_not_called()
+
+    @patch("main.fetch_flight_price")
+    @patch("main.print_quota_status")
+    @patch("main.init_db")
+    def test_targeted_mode_rejects_past_and_reversed_dates_and_partial_date_window(self, _mock_init, _mock_q, mock_fetch):
+        jan_2027 = datetime(2027, 1, 1)
+        self.assertEqual(resolve_target_months("ANY", date_from="rossz", date_to="", now=jan_2027), [])
+        self.assertEqual(resolve_target_months("ANY", date_from="", date_to="2027-02-30", now=jan_2027), [])
+        self.assertEqual(resolve_target_months("ANY", date_from="2028-05-01", date_to="", now=jan_2027), [])
+        self.assertEqual(resolve_target_months("ANY", date_from="", date_to="2026-12-01", now=jan_2027), [])
+        self.assertEqual(resolve_target_months("ANY", date_from="", date_to="2027-01-05", now=datetime(2027, 1, 20)), [])
+        self.assertEqual(resolve_target_months("ANY", date_from="2027-03-15", date_to="", now=jan_2027), [0])
+
+        with patch.dict(main.SEARCH_CONFIG, {
+            "target_airport": "OTP",
+            "target_city": "Bukarest",
+            "target_dep_date": "2020-07-07",
+            "target_ret_date": "",
+        }, clear=False):
+            main.run_flexible_pipeline()
+            mock_fetch.assert_not_called()
+
+        with patch.dict(main.SEARCH_CONFIG, {
+            "target_airport": "OTP",
+            "target_city": "Bukarest",
+            "target_dep_date": "2099-07-12",
+            "target_ret_date": "2099-07-07",
+        }, clear=False):
+            main.run_flexible_pipeline()
+            mock_fetch.assert_not_called()
+
+    @patch("bot_handler.send_telegram_alert", return_value=True)
+    @patch("bot_handler.generate_price_chart", side_effect=OSError("read-only fs"))
+    @patch("bot_handler.evaluate_destination", return_value={"score": 8.5, "is_fallback": False})
+    @patch("bot_handler.fetch_flight_price")
+    @patch("bot_handler.send_bot_text", return_value=True)
+    @patch("main.record_alert_sent")
+    @patch("main.send_telegram_alert", return_value=True)
+    @patch("main.generate_price_chart", side_effect=OSError("disk full"))
+    @patch("main.should_send_alert", return_value=True)
+    @patch("main.evaluate_destination", return_value={"score": 8.5, "is_fallback": False, "news_alert": "OK"})
+    @patch("main.evaluate_price_deal")
+    def test_chart_oserror_falls_back_to_text_only_telegram_alert(
+        self,
+        mock_deal,
+        _mock_main_ai,
+        _mock_spam,
+        _mock_main_chart,
+        mock_main_send,
+        _mock_rec,
+        _mock_bot_txt,
+        mock_bot_fetch,
+        _mock_bot_ai,
+        _mock_bot_chart,
+        mock_bot_send,
+    ):
+        mock_deal.return_value = {
+            "is_deal": True,
+            "recommendation": "BUY_NOW",
+            "median_price": 40000,
+            "discount_pct": 25.0,
+            "reason": "Teszt",
+        }
+        flight = {
+            "origin": "BUD",
+            "destination": "OTP",
+            "city_name": "Bukarest",
+            "departure_date": "2099-07-07",
+            "return_date": "2099-07-12",
+            "price": 30000,
+            "airline": "Wizz Air",
+            "duration_str": "1ó 35p",
+            "days_left": 100,
+            "price_insights": {},
+        }
+        process_verified_flights([dict(flight)], [], is_targeted=True)
+        self.assertEqual(mock_main_send.call_count, 1)
+        self.assertEqual(mock_main_send.call_args.args[0]["chart_path"], "")
+
+        mock_bot_fetch.return_value = dict(flight)
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(database, "DB_PATH", Path(tmpdir) / "chart_err.db"):
+            database.init_db()
+            wl_file = Path(tmpdir) / "wl.json"
+            wl_file.write_text("[]", encoding="utf-8")
+            bot_handler.dispatch_command("/check OTP 2099-07-07 2099-07-12", chat_id="1", token="t", watchlist_path=wl_file)
+            self.assertEqual(mock_bot_send.call_count, 1)
+            self.assertEqual(mock_bot_send.call_args.args[0]["chart_path"], "")
 
 if __name__ == "__main__":
     unittest.main()

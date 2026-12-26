@@ -5,7 +5,6 @@ from dotenv import load_dotenv
 from database import get_db, can_make_api_call, log_api_call
 
 load_dotenv()
-SERPAPI_KEY = os.getenv("SERPAPI_KEY")
 
 def _extract_time_only(raw_time: str) -> str:
     """'2027-07-07 06:15' -> '06:15' (ha csak óra:perc, vagy üres, biztonságosan visszaadja)."""
@@ -43,6 +42,10 @@ def _fetch_return_leg_schedule(base_params: dict, departure_token: str) -> str:
         return ""
 
 def fetch_flight_price(origin: str, destination: str, departure_date: str, return_date: str = None, max_stops: int = 1):
+    api_key = (os.getenv("SERPAPI_KEY") or "").strip()
+    if not api_key:
+        print("[HIBA] Hiányzó SERPAPI_KEY! Google Flights API hívás kihagyva.")
+        return None
     if not can_make_api_call():
         return None
 
@@ -55,7 +58,7 @@ def fetch_flight_price(origin: str, destination: str, departure_date: str, retur
         "stops": str(max_stops),
         "currency": "HUF",
         "hl": "hu",
-        "api_key": os.getenv("SERPAPI_KEY") or SERPAPI_KEY
+        "api_key": api_key
     }
 
     is_same_day = bool(return_date and return_date == departure_date)

@@ -465,7 +465,11 @@ def execute_live_check(
     analysis = evaluate_price_deal(flight)
     flight["median_price"] = analysis["median_price"]
     ai_review = evaluate_destination(dest, dep_date, city_name=city_name, airline=flight.get("airline", ""))
-    flight["chart_path"] = generate_price_chart(flight)
+    try:
+        flight["chart_path"] = generate_price_chart(flight)
+    except OSError as e:
+        print(f"⚠️ [GRAFIKON HIBA] Nem sikerült menteni a grafikont ({type(e).__name__}), szöveges értesítés megy ki.")
+        flight["chart_path"] = ""
 
     send_telegram_alert(flight, analysis, ai_review, is_targeted=True, chat_id=chat_id, token=token)
     return None

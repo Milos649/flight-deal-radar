@@ -256,9 +256,24 @@ def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "
         print(f"⚠️ [FIGYELEM] Érvénytelen SEARCH_PERIOD érték: {period_str}")
         return []
 
+    if date_from and not is_valid_date(date_from):
+        print(f"⚠️ [FIGYELEM] Érvénytelen DATE_FROM dátum: {date_from}")
+        return []
+    if date_to and not is_valid_date(date_to):
+        print(f"⚠️ [FIGYELEM] Érvénytelen DATE_TO dátum: {date_to}")
+        return []
+    if date_from and not date_to:
+        start_dt = datetime.strptime(date_from, "%Y-%m-%d")
+        if (start_dt.year - now.year) * 12 + (start_dt.month - now.month) > 6:
+            print(f"⏭️ [6 HÓNAPOS KORLÁT] A DATE_FROM ({date_from}) kívül esik a Google Explore 6 hónapos ablakán.")
+            return []
+    if date_to and not date_from and date_to < now.date().isoformat():
+        print(f"⚠️ [FIGYELEM] A DATE_TO ({date_to}) múltbeli dátumra mutat.")
+        return []
+
     has_date_range = bool(date_from and date_to)
     if has_date_range:
-        if not (is_valid_date(date_from) and is_valid_date(date_to) and date_from <= date_to):
+        if date_from > date_to:
             print(f"⚠️ [FIGYELEM] Érvénytelen DATE_FROM/DATE_TO intervallum: {date_from} - {date_to}")
             return []
 
@@ -362,7 +377,11 @@ def process_verified_flights(
                     flight_data["origin"], dest, dep_date, ret_date, flight_data["price"]
                 )
                 if can_notify:
-                    chart_path = generate_price_chart(flight_data)
+                    try:
+                        chart_path = generate_price_chart(flight_data)
+                    except OSError as e:
+                        print(f"⚠️ [GRAFIKON HIBA] Nem sikerült menteni a grafikont ({type(e).__name__}), szöveges értesítés megy ki.")
+                        chart_path = ""
                     flight_data["chart_path"] = chart_path
 
                     if send_telegram_alert(flight_data, analysis, ai_review, is_targeted=is_targeted):
@@ -406,6 +425,13 @@ def run_flexible_pipeline():
             return
         if ret_date and not is_valid_date(ret_date):
             print(f"[HIBA] Érvénytelen TARGET_RET_DATE formátum (YYYY-MM-DD szükséges): {ret_date}")
+            return
+        today_str = datetime.now(timezone.utc).date().isoformat()
+        if dep_date < today_str:
+            print(f"[HIBA] Múltbeli TARGET_DEP_DATE dátum: {dep_date}")
+            return
+        if ret_date and ret_date < dep_date:
+            print(f"[HIBA] A TARGET_RET_DATE ({ret_date}) nem lehet korábbi a TARGET_DEP_DATE ({dep_date}) dátumnál!")
             return
 
         if not ret_date and SEARCH_CONFIG["custom_stay_days"] is not None:
