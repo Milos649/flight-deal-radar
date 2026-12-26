@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from database import (
     days_since_last_check,
     get_latest_cached_flight,
@@ -41,7 +41,7 @@ def generate_flex_date_pairs(
         return []
 
     mode = (flex_mode or "both").strip().lower()
-    today_cutoff = today_str or datetime.now().strftime("%Y-%m-%d")
+    today_cutoff = today_str or datetime.now(timezone.utc).date().isoformat()
     dep_dt = datetime.strptime(departure_date, "%Y-%m-%d")
     ret_dt = datetime.strptime(return_date, "%Y-%m-%d") if return_date else None
     min_nights = 1 if (ret_dt is not None and ret_dt > dep_dt) else 0

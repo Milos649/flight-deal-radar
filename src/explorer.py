@@ -30,6 +30,19 @@ SAME_DAY_CAPABLE_AIRPORTS = {
     "OTP",                       # Románia (Bukarest)
 }
 
+
+def deduplicate_by_airport(deals: list[dict]) -> list[dict]:
+    """Ár szerint növekvő sorrendben megtartja reptérenként a legolcsóbb ajánlatot."""
+    unique_deals = []
+    seen_airports = set()
+    for deal in sorted(deals, key=lambda x: x["explore_price"]):
+        code = deal["destination"]
+        if code not in seen_airports:
+            seen_airports.add(code)
+            unique_deals.append(deal)
+    return unique_deals
+
+
 def discover_cheapest_destinations(
     origin: str = "BUD",
     region_key: str = "GREECE",
@@ -93,15 +106,7 @@ def discover_cheapest_destinations(
                 "airline": airline
             })
 
-    raw_deals.sort(key=lambda x: x["explore_price"])
-
-    unique_deals = []
-    seen_airports = set()
-    for deal in raw_deals:
-        code = deal["destination"]
-        if code not in seen_airports:
-            seen_airports.add(code)
-            unique_deals.append(deal)
+    unique_deals = deduplicate_by_airport(raw_deals)
 
     formatted_max = f"{max_price_huf:,}".replace(",", " ")
     print(f"✅ [TALÁLATOK] {len(unique_deals)} db egyedi reptér található {formatted_max} Ft alatt!")

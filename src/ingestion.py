@@ -1,6 +1,6 @@
 import os
 import requests
-from datetime import datetime
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 from database import get_db, can_make_api_call, log_api_call
 
@@ -116,7 +116,7 @@ def fetch_flight_price(origin: str, destination: str, departure_date: str, retur
     duration_str = f"{hours}ó {mins}p (Odaút: {outbound_sched}{return_part}, {stops_label}){day_trip_tag}"
 
     dep_dt = datetime.strptime(departure_date, "%Y-%m-%d")
-    days_left = (dep_dt.date() - datetime.now().date()).days
+    days_left = (dep_dt.date() - datetime.now(timezone.utc).date()).days
     price_insights = data.get("price_insights", {})
 
     save_price(origin, destination, departure_date, return_date, airline, price, days_left)
@@ -136,16 +136,17 @@ def fetch_flight_price(origin: str, destination: str, departure_date: str, retur
 
 def save_price(origin, destination, dep_date, ret_date, airline, price, days_left):
     ret_key = ret_date or ""
+    scraped_date = datetime.now(timezone.utc).date().isoformat()
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO price_history
             (origin, destination, departure_date, return_date, airline, price_huf, days_before_departure, scraped_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?, DATE('now'))
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(origin, destination, departure_date, return_date, scraped_date)
             DO UPDATE SET
                 price_huf = excluded.price_huf,
                 airline = excluded.airline,
                 scraped_at = CURRENT_TIMESTAMP
-        """, (origin, destination, dep_date, ret_key, airline, price, days_left))
+        """, (origin, destination, dep_date, ret_key, airline, price, days_left, scraped_date))
     print(f"[UPSERT MENTVE] {origin} -> {destination} ({dep_date} -> {ret_key}): {price} HUF ({airline})")

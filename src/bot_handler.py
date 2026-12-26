@@ -3,7 +3,7 @@ import json
 import os
 import re
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import requests
 from dotenv import load_dotenv
@@ -17,6 +17,7 @@ from database import (
     get_latest_cached_flight,
     get_monthly_api_limit,
     get_monthly_api_usage,
+    is_valid_date,
     set_bot_offset,
 )
 from fx_rates import get_eur_huf_rate
@@ -28,14 +29,6 @@ load_dotenv()
 
 DEFAULT_WATCHLIST_PATH = BASE_DIR / "watchlist.json"
 IATA_RE = re.compile(r"^[A-Z]{3}$")
-
-
-def _is_valid_date(date_str: str) -> bool:
-    try:
-        datetime.strptime(date_str, "%Y-%m-%d")
-        return True
-    except ValueError:
-        return False
 
 
 class WatchlistFileError(Exception):
@@ -243,12 +236,12 @@ def handle_add_command(args: list[str], watchlist_path: Path = DEFAULT_WATCHLIST
         return f"⚠️ Érvénytelen reptér IATA kód (3 angol betű szükséges, pl. OTP, BGY): <code>{html.escape(dest)}</code>"
 
     dep_date = args[1].strip()
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    if not _is_valid_date(dep_date) or dep_date < today_str:
+    today_str = datetime.now(timezone.utc).date().isoformat()
+    if not is_valid_date(dep_date) or dep_date < today_str:
         return f"⚠️ Érvénytelen vagy múltbeli indulási dátum (YYYY-MM-DD szükséges): <code>{html.escape(dep_date)}</code>"
 
     third = args[2].strip()
-    if third == "-" or _is_valid_date(third):
+    if third == "-" or is_valid_date(third):
         if len(args) < 4:
             return "⚠️ Add meg a célárat is forintban (pl. <code>45000</code>)!"
         ret_date = "" if third == "-" else third
@@ -422,7 +415,7 @@ def execute_live_check(
         dest = args[0].strip().upper()
         if not IATA_RE.match(dest):
             return f"⚠️ Érvénytelen IATA kód (vagy watchlist sorszám): <code>{html.escape(dest)}</code>"
-        if len(args) < 2 or not _is_valid_date(args[1].strip()):
+        if len(args) < 2 or not is_valid_date(args[1].strip()):
             return "⚠️ Add meg az indulási dátumot is (<code>YYYY-MM-DD</code>)! Példa: <code>/check BGY 2027-03-15</code>"
         dep_date = args[1].strip()
         ret_date = ""
@@ -430,15 +423,15 @@ def execute_live_check(
         if len(args) >= 3:
             if args[2].strip() == "-":
                 city_tokens = args[3:]
-            elif _is_valid_date(args[2].strip()):
+            elif is_valid_date(args[2].strip()):
                 ret_date = args[2].strip()
                 if ret_date < dep_date:
                     return "⚠️ A visszaút dátuma nem lehet korábbi az indulásnál!"
                 city_tokens = args[3:]
         city_name = " ".join(city_tokens).strip() or dest
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    if not _is_valid_date(dep_date) or dep_date < today_str:
+    today_str = datetime.now(timezone.utc).date().isoformat()
+    if not is_valid_date(dep_date) or dep_date < today_str:
         return f"⚠️ Érvénytelen vagy múltbeli indulási dátum (YYYY-MM-DD szükséges): <code>{html.escape(dep_date)}</code>"
 
     if not can_make_api_call():
@@ -471,7 +464,7 @@ def execute_live_check(
     ai_review = evaluate_destination(dest, dep_date, city_name=city_name, airline=flight.get("airline", ""))
     flight["chart_path"] = generate_price_chart(flight)
 
-    send_telegram_alert(flight, analysis, ai_review, is_targeted=True)
+    send_telegram_alert(flight, analysis, ai_review, is_targeted=True, chat_id=chat_id, token=token)
     return None
 
 

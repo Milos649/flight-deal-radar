@@ -1,6 +1,7 @@
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -33,6 +34,13 @@ def get_db():
         raise
     finally:
         conn.close()
+
+def is_valid_date(date_str: str) -> bool:
+    try:
+        return datetime.strptime(date_str, "%Y-%m-%d").strftime("%Y-%m-%d") == date_str
+    except (ValueError, TypeError):
+        return False
+
 
 def get_deterministic_daily_cost(airport_code: str) -> int:
     """Visszaadja a város determinisztikus napi költségindexét EUR-ban."""
@@ -174,29 +182,31 @@ def can_make_api_call(limit: int | None = None) -> bool:
 def days_since_last_check(origin: str, destination: str, dep_date: str, ret_date: str = "") -> int | None:
     """Visszaadja, hány naptári napja ellenőriztük utoljára ezt az útvonalat a price_history alapján."""
     ret_key = ret_date or ""
+    today_utc = datetime.now(timezone.utc).date().isoformat()
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT CAST(ROUND(JULIANDAY(DATE('now')) - JULIANDAY(MAX(scraped_date))) AS INTEGER)
+            SELECT CAST(ROUND(JULIANDAY(?) - JULIANDAY(MAX(scraped_date))) AS INTEGER)
             FROM price_history
             WHERE origin = ? AND destination = ? AND departure_date = ? AND return_date = ?
-        """, (origin, destination, dep_date, ret_key))
+        """, (today_utc, origin, destination, dep_date, ret_key))
         row = cursor.fetchone()
         return row[0] if row and row[0] is not None else None
 
 def get_latest_cached_flight(origin: str, destination: str, dep_date: str, ret_date: str = "") -> dict | None:
     """Visszaadja az adott útvonal legutóbbi lokálisan mentett árát és légitársaságát (0 API kredit)."""
     ret_key = ret_date or ""
+    today_utc = datetime.now(timezone.utc).date().isoformat()
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT price_huf, airline,
-                   CAST(ROUND(JULIANDAY(DATE('now')) - JULIANDAY(scraped_date)) AS INTEGER) AS days_ago
+                   CAST(ROUND(JULIANDAY(?) - JULIANDAY(scraped_date)) AS INTEGER) AS days_ago
             FROM price_history
             WHERE origin = ? AND destination = ? AND departure_date = ? AND return_date = ?
             ORDER BY scraped_date DESC, id DESC
             LIMIT 1
-        """, (origin, destination, dep_date, ret_key))
+        """, (today_utc, origin, destination, dep_date, ret_key))
         row = cursor.fetchone()
         if not row:
             return None

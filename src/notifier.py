@@ -5,8 +5,6 @@ from dotenv import load_dotenv
 from fx_rates import calculate_total_trip_cost
 
 load_dotenv()
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 def _build_flex_section(flight: dict) -> str:
     flex_comp = flight.get("flex_comparison") or {}
@@ -87,8 +85,17 @@ def _build_flex_section(flight: dict) -> str:
     )
 
 
-def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_targeted: bool = False) -> bool:
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+def send_telegram_alert(
+    flight: dict,
+    analysis: dict,
+    ai_review: dict,
+    is_targeted: bool = False,
+    chat_id: str | None = None,
+    token: str | None = None,
+) -> bool:
+    bot_token = token or os.getenv("TELEGRAM_TOKEN")
+    target_chat = chat_id or os.getenv("TELEGRAM_CHAT_ID")
+    if not bot_token or not target_chat:
         print("[HIBA] Hiányzó Telegram konfiguráció a .env fájlból!")
         return False
 
@@ -232,10 +239,10 @@ def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_target
     photo_msg_id = None
     chart_path = flight.get("chart_path", "")
     if chart_path and os.path.exists(chart_path):
-        photo_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+        photo_url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
         try:
             with open(chart_path, "rb") as photo:
-                photo_resp = requests.post(photo_url, files={"photo": photo}, data={"chat_id": TELEGRAM_CHAT_ID}, timeout=15)
+                photo_resp = requests.post(photo_url, files={"photo": photo}, data={"chat_id": target_chat}, timeout=15)
                 if photo_resp.status_code == 200:
                     photo_msg_id = (photo_resp.json().get("result") or {}).get("message_id")
                 else:
@@ -243,9 +250,9 @@ def send_telegram_alert(flight: dict, analysis: dict, ai_review: dict, is_target
         except (requests.RequestException, ValueError) as e:
             print(f"[TELEGRAM KÉP HÁLÓZATI HIBA] {e}")
 
-    text_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    text_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
+        "chat_id": target_chat,
         "text": message,
         "parse_mode": "HTML",
         "disable_web_page_preview": True

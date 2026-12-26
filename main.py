@@ -1,7 +1,7 @@
 import json
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -11,6 +11,7 @@ load_dotenv()
 from database import (
     BASE_DIR,
     init_db,
+    is_valid_date,
     should_send_alert,
     record_alert_sent,
     get_monthly_api_usage,
@@ -18,7 +19,7 @@ from database import (
     days_since_last_check,
     evaluate_watchlist_alert,
 )
-from explorer import discover_cheapest_destinations, deep_check_top_candidates
+from explorer import deduplicate_by_airport, discover_cheapest_destinations, deep_check_top_candidates
 from flex_optimizer import evaluate_flex_alternatives
 from ingestion import fetch_flight_price
 from analyzer import evaluate_price_deal
@@ -55,13 +56,6 @@ def parse_optional_int(env_key: str) -> int | None:
         return None
     return int(val)
 
-def is_valid_date(date_str: str) -> bool:
-    try:
-        datetime.strptime(date_str, "%Y-%m-%d")
-        return True
-    except ValueError:
-        return False
-
 SEARCH_CONFIG = {
     "origin": os.getenv("SEARCH_ORIGIN") or "BUD",
     "region_mode": os.getenv("SEARCH_REGION") or "WATCHLIST_ONLY",
@@ -90,7 +84,7 @@ def load_active_watchlist(path: Path = WATCHLIST_PATH) -> list[dict]:
         print(f"⚠️ [WATCHLIST HIBA] Nem sikerült beolvasni a {path.name} fájlt: {e}")
         return []
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(timezone.utc).date().isoformat()
     active_items = []
     for item in items:
         if not item.get("active", False):
@@ -215,7 +209,7 @@ def resolve_target_regions(region_mode: str) -> list[str]:
         print("📌 [WATCHLIST_ONLY] Régiós Explore keresés kikapcsolva – csak a figyelőlista fut.")
         return []
     if mode == "AUTO_ROTATE":
-        day_of_year = datetime.now().timetuple().tm_yday
+        day_of_year = datetime.now(timezone.utc).date().timetuple().tm_yday
         selected = ROTATION_POOL[day_of_year % len(ROTATION_POOL)]
         print(f"🔄 [AUTO-ROTATE] A mai nap régiója (kvóta-optimalizált): {selected}")
         return [selected]
@@ -223,7 +217,7 @@ def resolve_target_regions(region_mode: str) -> list[str]:
 
 def is_year_month_in_explore_window(year: int, month: int, now: datetime | None = None) -> bool:
     """Ellenőrzi, hogy egy konkrét (év, hónap) pár beleesik-e a Google Travel Explore 0..6 hónapos ablakába."""
-    now = now or datetime.now()
+    now = now or datetime.now(timezone.utc)
     months_ahead = (year - now.year) * 12 + (month - now.month)
     return 0 <= months_ahead <= 6
 
@@ -231,12 +225,12 @@ def is_month_in_explore_window(month: int, now: datetime | None = None) -> bool:
     """Ellenőrzi, hogy a kért hónap (1..12, vagy 0=bármikor) beleesik-e a Google Travel Explore 6 hónapos ablakába."""
     if month == 0:
         return True
-    now = now or datetime.now()
+    now = now or datetime.now(timezone.utc)
     year = now.year if month >= now.month else now.year + 1
     return is_year_month_in_explore_window(year, month, now=now)
 
 def resolve_target_months(period_str: str, date_from: str = "", date_to: str = "", now: datetime | None = None) -> list[int]:
-    now = now or datetime.now()
+    now = now or datetime.now(timezone.utc)
     raw = (period_str or "").strip().upper() or "ANY"
     months: list[int] = []
 
@@ -466,13 +460,7 @@ def run_flexible_pipeline():
             SEARCH_CONFIG["date_to"]
         )
 
-        merged_candidates.sort(key=lambda x: x["explore_price"])
-        candidates = []
-        seen_airports = set()
-        for c in merged_candidates:
-            if c["destination"] not in seen_airports:
-                seen_airports.add(c["destination"])
-                candidates.append(c)
+        candidates = deduplicate_by_airport(merged_candidates)
 
         if not candidates:
             print(f"Nincs a büdzsén és dátumablakon belüli találat ebben a régióban: {region}")

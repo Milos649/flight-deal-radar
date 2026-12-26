@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -353,7 +353,7 @@ class TestFlightRadarPipeline(unittest.TestCase):
 
     @patch("ingestion.requests.get")
     def test_ingestion_days_left_calendar_date_and_outbound_schedule(self, mock_get):
-        tomorrow_str = (datetime.now().date() + timedelta(days=1)).strftime("%Y-%m-%d")
+        tomorrow_str = (datetime.now(timezone.utc).date() + timedelta(days=1)).strftime("%Y-%m-%d")
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
@@ -412,8 +412,7 @@ class TestFlightRadarPipeline(unittest.TestCase):
 
             mock_post.side_effect = [photo_resp, text_resp]
 
-            with patch.object(notifier, "TELEGRAM_TOKEN", "test_token"), \
-                 patch.object(notifier, "TELEGRAM_CHAT_ID", "12345"), \
+            with patch.dict(os.environ, {"TELEGRAM_TOKEN": "test_token", "TELEGRAM_CHAT_ID": "12345"}, clear=False), \
                  patch("notifier.calculate_total_trip_cost", return_value={
                      "nights": None, "is_same_day": False, "daily_eur": 55,
                      "eur_huf_rate": 400.0, "is_live_fx": True,
@@ -599,8 +598,7 @@ class TestFlightRadarPipeline(unittest.TestCase):
         text_resp.status_code = 200
         mock_post.return_value = text_resp
 
-        with patch.object(notifier, "TELEGRAM_TOKEN", "test_token"), \
-             patch.object(notifier, "TELEGRAM_CHAT_ID", "12345"), \
+        with patch.dict(os.environ, {"TELEGRAM_TOKEN": "test_token", "TELEGRAM_CHAT_ID": "12345"}, clear=False), \
              patch("notifier.calculate_total_trip_cost", return_value={
                  "nights": 5, "is_same_day": False, "daily_eur": 55,
                  "eur_huf_rate": 400.0, "is_live_fx": True,
@@ -774,10 +772,14 @@ class TestFlightRadarPipeline(unittest.TestCase):
                 res1 = bot_handler.dispatch_command("/check 1", chat_id="111", token="tok", watchlist_path=wl_file)
                 self.assertIsNone(res1)
                 self.assertEqual(mock_alert.call_count, 1)
+                self.assertEqual(mock_alert.call_args.kwargs["chat_id"], "111")
+                self.assertEqual(mock_alert.call_args.kwargs["token"], "tok")
 
-                res2 = bot_handler.dispatch_command("/check BGY 2099-03-15 2099-03-17 Milánó", chat_id="111", token="tok", watchlist_path=wl_file)
+                res2 = bot_handler.dispatch_command("/check BGY 2099-03-15 2099-03-17 Milánó", chat_id="222", token="tok2", watchlist_path=wl_file)
                 self.assertIsNone(res2)
                 self.assertEqual(mock_alert.call_count, 2)
+                self.assertEqual(mock_alert.call_args.kwargs["chat_id"], "222")
+                self.assertEqual(mock_alert.call_args.kwargs["token"], "tok2")
 
     def test_bot_check_blocked_by_finops_quota_guard(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1283,10 +1285,10 @@ class TestFlightRadarPipeline(unittest.TestCase):
                     "price": 15000,
                     "price_insights": {},
                 }
-                with patch("visualizer.pd.read_sql_query", wraps=visualizer.pd.read_sql_query) as spy_sql:
-                    chart_file = visualizer.generate_price_chart(flight_payload)
-                    self.assertEqual(spy_sql.call_args.kwargs["params"], ("BUD", "LTN", "2027-05-15", ""))
+                series = visualizer.prepare_price_series(flight_payload)
+                self.assertEqual([p[1] for p in series], [19000, 15000])
 
+                chart_file = visualizer.generate_price_chart(flight_payload)
                 self.assertTrue(os.path.exists(chart_file))
                 self.assertTrue(chart_file.endswith("chart_BUD_LTN_2027-05-15.png"))
                 self.assertEqual(visualizer.plt.get_fignums(), [])
@@ -1320,6 +1322,118 @@ class TestFlightRadarPipeline(unittest.TestCase):
         mock_get.reset_mock()
         self.assertEqual(news_radar.fetch_destination_news('  ""  ', "Wizz Air"), [])
         mock_get.assert_not_called()
+
+    def test_visualizer_stdlib_series_merges_deduplicates_and_sorts_utc(self):
+        self.assertNotIn("pd", vars(visualizer))
+        reqs = (ROOT_DIR / "requirements.txt").read_text(encoding="utf-8").lower()
+        self.assertNotIn("pandas", reqs)
+
+        t_mid = 1700086400  # 2023-11-15 22:13:20 UTC
+        t_late = 1700172800  # 2023-11-16 22:13:20 UTC
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            with patch.object(database, "DB_PATH", tmp_path / "data" / "vis_series.db"):
+                database.init_db()
+                with database.get_db() as conn:
+                    # Korábbi mérés + t_mid-del azonos másodpercű lokális mérés (deduplikáció)
+                    conn.execute("""
+                        INSERT INTO price_history
+                        (origin, destination, departure_date, return_date, airline, price_huf, days_before_departure, scraped_date, scraped_at)
+                        VALUES
+                        ('BUD', 'BCN', '2027-05-10', '2027-05-14', 'Wizz Air', 31000, 100, '2023-11-14', '2023-11-14 08:00:00'),
+                        ('BUD', 'BCN', '2027-05-10', '2027-05-14', 'Wizz Air', 27500, 99, '2023-11-15', '2023-11-15 22:13:20')
+                    """)
+
+                points = visualizer.prepare_price_series({
+                    "origin": "BUD",
+                    "destination": "BCN",
+                    "departure_date": "2027-05-10",
+                    "return_date": "2027-05-14",
+                    "price": 24000,
+                    "price_insights": {
+                        "price_history": [
+                            [t_late, 26000],
+                            [t_mid, 29000],
+                        ]
+                    },
+                })
+                self.assertEqual([p[1] for p in points], [31000, 27500, 26000, 24000])
+                self.assertEqual([p[0] for p in points], sorted(p[0] for p in points))
+                self.assertTrue(all(p[0].tzinfo == timezone.utc for p in points))
+
+                # Jövőbeli / azonos másodpercű utolsó mérés esetén sem írja felül az előző pontot
+                with database.get_db() as conn:
+                    conn.execute("""
+                        INSERT INTO price_history
+                        (origin, destination, departure_date, return_date, airline, price_huf, days_before_departure, scraped_date, scraped_at)
+                        VALUES ('BUD', 'BCN', '2027-05-10', '2027-05-14', 'Wizz Air', 25000, 10, '2099-01-01', '2099-01-01 12:00:00')
+                    """)
+                skew_points = visualizer.prepare_price_series({
+                    "origin": "BUD",
+                    "destination": "BCN",
+                    "departure_date": "2027-05-10",
+                    "return_date": "2027-05-14",
+                    "price": 22000,
+                    "price_insights": {},
+                })
+                self.assertEqual([p[1] for p in skew_points][-2:], [25000, 22000])
+
+    @patch("notifier.requests.post")
+    def test_notifier_custom_chat_id_and_token_override_and_shared_helpers(self, mock_post):
+        photo_resp = MagicMock(status_code=200)
+        photo_resp.json.return_value = {"ok": True, "result": {"message_id": 42}}
+        text_resp = MagicMock(status_code=200)
+        mock_post.side_effect = [photo_resp, text_resp]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chart = Path(tmpdir) / "c.png"
+            chart.write_bytes(b"PNG")
+            with patch.dict(os.environ, {"TELEGRAM_TOKEN": "default_tok", "TELEGRAM_CHAT_ID": "000"}, clear=False), \
+                 patch("notifier.calculate_total_trip_cost", return_value={
+                     "nights": None, "is_same_day": False, "daily_eur": 75,
+                     "eur_huf_rate": 400.0, "is_live_fx": True,
+                     "stay_cost_eur": None, "stay_cost_huf": None, "total_cost_huf": 15000,
+                 }):
+                ok = notifier.send_telegram_alert(
+                    flight={
+                        "origin": "BUD",
+                        "destination": "LTN",
+                        "city_name": "London",
+                        "departure_date": "2027-05-15",
+                        "return_date": "",
+                        "price": 15000,
+                        "airline": "Wizz Air",
+                        "duration_str": "2ó 35p",
+                        "days_left": 80,
+                        "chart_path": str(chart),
+                    },
+                    analysis={"median_price": 20000, "discount_pct": 25.0, "recommendation": "BUY_NOW", "reason": "Teszt"},
+                    ai_review={"score": 8.0, "is_fallback": False, "weather_vibe": "Jó", "news_alert": "OK", "pros": ["A"], "cons": ["B"], "summary_hu": "OK."},
+                    is_targeted=True,
+                    chat_id="override_chat_99",
+                    token="override_tok_abc",
+                )
+                self.assertTrue(ok)
+                self.assertEqual(mock_post.call_count, 2)
+                self.assertIn("botoverride_tok_abc/sendPhoto", mock_post.call_args_list[0].args[0])
+                self.assertEqual(mock_post.call_args_list[0].kwargs["data"]["chat_id"], "override_chat_99")
+                self.assertIn("botoverride_tok_abc/sendMessage", mock_post.call_args_list[1].args[0])
+                self.assertEqual(mock_post.call_args_list[1].kwargs["json"]["chat_id"], "override_chat_99")
+
+        self.assertTrue(database.is_valid_date("2027-07-07"))
+        self.assertFalse(database.is_valid_date("2027-7-7"))
+        self.assertFalse(database.is_valid_date("2027-02-30"))
+        self.assertFalse(database.is_valid_date(None))
+
+        deduped = explorer.deduplicate_by_airport([
+            {"destination": "BGY", "explore_price": 24000},
+            {"destination": "OTP", "explore_price": 19000},
+            {"destination": "BGY", "explore_price": 16000},
+        ])
+        self.assertEqual(deduped, [
+            {"destination": "BGY", "explore_price": 16000},
+            {"destination": "OTP", "explore_price": 19000},
+        ])
 
 if __name__ == "__main__":
     unittest.main()
